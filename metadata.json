@@ -1,0 +1,6 @@
+{
+  "name": "AegisPay Gateway",
+  "description": "Self-hosted multi-method payment gateway with Cards, 3-D Secure, Dynamic UPI QR, NetBanking, Wallets, Fraud Shield, and HMAC-SHA256 signed webhooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

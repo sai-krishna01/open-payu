@@ -1,0 +1,164 @@
+{
+  "entities": {
+    "MerchantConfig": {
+      "title": "MerchantConfig",
+      "description": "Merchant gateway settings, white-label branding, enabled payment methods, and security rules.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "brandName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supportEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "accentColor": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "currency": { "type": "string", "enum": ["INR", "USD", "EUR"] },
+        "upiVpa": { "type": "string", "minLength": 3, "maxLength": 100 },
+        "upiVerificationMode": { "type": "string", "enum": ["MANUAL_REVIEW", "AUTO_CAPTURE"] },
+        "payoutAccountName": { "type": "string", "maxLength": 100 },
+        "payoutBankName": { "type": "string", "maxLength": 100 },
+        "payoutAccountNumber": { "type": "string", "maxLength": 40 },
+        "payoutIfscOrSwift": { "type": "string", "maxLength": 32 },
+        "cardAcquirer": { "type": "string", "enum": ["SANDBOX", "STRIPE", "RAZORPAY", "CASHFREE"] },
+        "webhookUrl": { "type": "string", "maxLength": 300 },
+        "publishableKey": { "type": "string", "minLength": 8, "maxLength": 80 },
+        "secretKeyHint": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "enabledMethods": { "type": "array" },
+        "maxTransactionAmount": { "type": "number" },
+        "threeDsThreshold": { "type": "number" },
+        "velocityLimitPerMin": { "type": "number" },
+        "codMaxAmount": { "type": "number" },
+        "blockedBins": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "brandName",
+        "supportEmail",
+        "accentColor",
+        "currency",
+        "upiVpa",
+        "upiVerificationMode",
+        "payoutAccountName",
+        "payoutBankName",
+        "payoutAccountNumber",
+        "payoutIfscOrSwift",
+        "cardAcquirer",
+        "publishableKey",
+        "secretKeyHint",
+        "enabledMethods",
+        "maxTransactionAmount",
+        "threeDsThreshold",
+        "velocityLimitPerMin",
+        "codMaxAmount",
+        "blockedBins",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "A payment gateway transaction record with tokenized card/payment metadata and fraud evaluation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR", "USD", "EUR"] },
+        "method": { "type": "string", "enum": ["CARD", "UPI", "NETBANKING", "WALLET", "COD"] },
+        "status": { "type": "string", "enum": ["INITIATED", "PENDING_3DS", "CAPTURED", "FAILED", "BLOCKED", "REFUNDED", "EXPIRED"] },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "instrumentSummary": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tokenId": { "type": "string", "maxLength": 80 },
+        "utr": { "type": "string", "maxLength": 48 },
+        "riskScore": { "type": "number" },
+        "riskDecision": { "type": "string", "enum": ["ALLOW", "CHALLENGE_3DS", "BLOCK"] },
+        "riskReasons": { "type": "array" },
+        "deviceFingerprint": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "threeDsStatus": { "type": "string", "enum": ["NOT_REQUIRED", "CHALLENGED", "AUTHENTICATED", "FAILED"] },
+        "webhookStatus": { "type": "string", "enum": ["PENDING", "DELIVERED", "FAILED", "SKIPPED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "orderId",
+        "amount",
+        "currency",
+        "method",
+        "status",
+        "customerName",
+        "customerEmail",
+        "instrumentSummary",
+        "tokenId",
+        "utr",
+        "riskScore",
+        "riskDecision",
+        "riskReasons",
+        "deviceFingerprint",
+        "threeDsStatus",
+        "webhookStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BannedDevice": {
+      "title": "BannedDevice",
+      "description": "A device fingerprint explicitly blocked from completing checkout attempts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fingerprint": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fingerprint", "reason", "active", "createdAt", "updatedAt"]
+    },
+    "WebhookDelivery": {
+      "title": "WebhookDelivery",
+      "description": "Signed HMAC-SHA256 webhook outbox delivery log.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "event": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "endpoint": { "type": "string", "maxLength": 300 },
+        "signature": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["DELIVERED", "FAILED", "SIMULATED"] },
+        "httpCode": { "type": "number" },
+        "payloadSummary": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "transactionId",
+        "event",
+        "endpoint",
+        "signature",
+        "status",
+        "httpCode",
+        "payloadSummary",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/merchants/{merchantId}": {
+      "schema": { "$ref": "#/entities/MerchantConfig" },
+      "description": "Merchant gateway settings and security rules scoped strictly to the authenticated merchant owner."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Payment gateway transactions scoped strictly to ownerId."
+    },
+    "/bannedDevices/{deviceId}": {
+      "schema": { "$ref": "#/entities/BannedDevice" },
+      "description": "Device fingerprint blocklist entries scoped strictly to ownerId."
+    },
+    "/webhookDeliveries/{deliveryId}": {
+      "schema": { "$ref": "#/entities/WebhookDelivery" },
+      "description": "Immutable HMAC-SHA256 signed webhook delivery audit log scoped strictly to ownerId."
+    }
+  }
+}

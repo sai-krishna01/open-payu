@@ -1,0 +1,302 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'saikrishnadadi0510@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(ownerId) {
+      return isVerifiedUser() && request.auth.uid == ownerId;
+    }
+
+    function isValidCurrency(val) {
+      return val in ['INR', 'USD', 'EUR'];
+    }
+
+    function isValidMethod(val) {
+      return val in ['CARD', 'UPI', 'NETBANKING', 'WALLET', 'COD'];
+    }
+
+    function isValidTxStatus(val) {
+      return val in ['INITIATED', 'PENDING_3DS', 'CAPTURED', 'FAILED', 'BLOCKED', 'REFUNDED', 'EXPIRED'];
+    }
+
+    function isValidRiskDecision(val) {
+      return val in ['ALLOW', 'CHALLENGE_3DS', 'BLOCK'];
+    }
+
+    function isValidThreeDs(val) {
+      return val in ['NOT_REQUIRED', 'CHALLENGED', 'AUTHENTICATED', 'FAILED'];
+    }
+
+    function isValidWebhookStatus(val) {
+      return val in ['PENDING', 'DELIVERED', 'FAILED', 'SKIPPED'];
+    }
+
+    function isValidMerchantConfig(data) {
+      return data.keys().hasAll([
+          'ownerId', 'brandName', 'supportEmail', 'accentColor', 'currency',
+          'upiVpa', 'upiVerificationMode', 'payoutAccountName', 'payoutBankName',
+          'payoutAccountNumber', 'payoutIfscOrSwift', 'cardAcquirer',
+          'webhookUrl', 'publishableKey', 'secretKeyHint',
+          'enabledMethods', 'maxTransactionAmount', 'threeDsThreshold',
+          'velocityLimitPerMin', 'codMaxAmount', 'blockedBins',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'brandName', 'supportEmail', 'accentColor', 'currency',
+          'upiVpa', 'upiVerificationMode', 'payoutAccountName', 'payoutBankName',
+          'payoutAccountNumber', 'payoutIfscOrSwift', 'cardAcquirer',
+          'webhookUrl', 'publishableKey', 'secretKeyHint',
+          'enabledMethods', 'maxTransactionAmount', 'threeDsThreshold',
+          'velocityLimitPerMin', 'codMaxAmount', 'blockedBins',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 80
+        && data.supportEmail is string && data.supportEmail.size() >= 3 && data.supportEmail.size() <= 120
+        && data.accentColor is string && data.accentColor.size() == 7 && data.accentColor.matches('^#[0-9a-fA-F]{6}$')
+        && isValidCurrency(data.currency)
+        && data.upiVpa is string && data.upiVpa.size() >= 3 && data.upiVpa.size() <= 100
+        && data.upiVerificationMode in ['MANUAL_REVIEW', 'AUTO_CAPTURE']
+        && data.payoutAccountName is string && data.payoutAccountName.size() <= 100
+        && data.payoutBankName is string && data.payoutBankName.size() <= 100
+        && data.payoutAccountNumber is string && data.payoutAccountNumber.size() <= 40
+        && data.payoutIfscOrSwift is string && data.payoutIfscOrSwift.size() <= 32
+        && data.cardAcquirer in ['SANDBOX', 'STRIPE', 'RAZORPAY', 'CASHFREE']
+        && data.webhookUrl is string && data.webhookUrl.size() <= 300
+        && data.publishableKey is string && data.publishableKey.size() >= 8 && data.publishableKey.size() <= 80
+        && data.secretKeyHint is string && data.secretKeyHint.size() >= 4 && data.secretKeyHint.size() <= 32
+        && data.enabledMethods is list && data.enabledMethods.size() >= 1 && data.enabledMethods.size() <= 5
+        && data.enabledMethods.hasOnly(['CARD', 'UPI', 'NETBANKING', 'WALLET', 'COD'])
+        && data.maxTransactionAmount is number && data.maxTransactionAmount >= 1 && data.maxTransactionAmount <= 10000000
+        && data.threeDsThreshold is number && data.threeDsThreshold >= 0 && data.threeDsThreshold <= 10000000
+        && data.velocityLimitPerMin is number && data.velocityLimitPerMin >= 1 && data.velocityLimitPerMin <= 500
+        && data.codMaxAmount is number && data.codMaxAmount >= 0 && data.codMaxAmount <= 1000000
+        && data.blockedBins is list && data.blockedBins.size() <= 50
+        && (data.blockedBins.size() == 0 || (data.blockedBins[0] is string && data.blockedBins[0].size() <= 12))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'ownerId', 'orderId', 'amount', 'currency', 'method', 'status',
+          'customerName', 'customerEmail', 'instrumentSummary', 'tokenId', 'utr',
+          'riskScore', 'riskDecision', 'riskReasons', 'deviceFingerprint',
+          'threeDsStatus', 'webhookStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'amount', 'currency', 'method', 'status',
+          'customerName', 'customerEmail', 'instrumentSummary', 'tokenId', 'utr',
+          'riskScore', 'riskDecision', 'riskReasons', 'deviceFingerprint',
+          'threeDsStatus', 'webhookStatus', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.orderId is string && data.orderId.size() >= 2 && data.orderId.size() <= 64 && data.orderId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.amount is number && data.amount > 0 && data.amount <= 10000000
+        && isValidCurrency(data.currency)
+        && isValidMethod(data.method)
+        && isValidTxStatus(data.status)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 120
+        && data.instrumentSummary is string && data.instrumentSummary.size() >= 1 && data.instrumentSummary.size() <= 120
+        && data.tokenId is string && data.tokenId.size() <= 80
+        && data.utr is string && data.utr.size() <= 48
+        && data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100
+        && isValidRiskDecision(data.riskDecision)
+        && data.riskReasons is list && data.riskReasons.size() <= 10
+        && (data.riskReasons.size() == 0 || (data.riskReasons[0] is string && data.riskReasons[0].size() <= 160))
+        && data.deviceFingerprint is string && data.deviceFingerprint.size() >= 8 && data.deviceFingerprint.size() <= 128
+        && isValidThreeDs(data.threeDsStatus)
+        && isValidWebhookStatus(data.webhookStatus)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBannedDevice(data) {
+      return data.keys().hasAll(['ownerId', 'fingerprint', 'reason', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'fingerprint', 'reason', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.fingerprint is string && data.fingerprint.size() >= 8 && data.fingerprint.size() <= 128 && data.fingerprint.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 200
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWebhookDelivery(data) {
+      return data.keys().hasAll([
+          'ownerId', 'transactionId', 'event', 'endpoint',
+          'signature', 'status', 'httpCode', 'payloadSummary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'transactionId', 'event', 'endpoint',
+          'signature', 'status', 'httpCode', 'payloadSummary', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.transactionId)
+        && data.event is string && data.event.size() >= 2 && data.event.size() <= 48
+        && data.endpoint is string && data.endpoint.size() <= 300
+        && data.signature is string && data.signature.size() >= 16 && data.signature.size() <= 128
+        && data.status in ['DELIVERED', 'FAILED', 'SIMULATED']
+        && data.httpCode is number && data.httpCode >= 0 && data.httpCode <= 599
+        && data.payloadSummary is string && data.payloadSummary.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    // Merchant Config: 1 document per merchant UID
+    match /merchants/{merchantId} {
+      allow get: if isValidId(merchantId) && (isOwner(merchantId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(merchantId)
+        && merchantId == request.auth.uid
+        && isValidMerchantConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(merchantId)
+        && isValidMerchantConfig(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'brandName', 'supportEmail', 'accentColor', 'currency',
+            'upiVpa', 'upiVerificationMode', 'payoutAccountName', 'payoutBankName',
+            'payoutAccountNumber', 'payoutIfscOrSwift', 'cardAcquirer',
+            'webhookUrl', 'publishableKey', 'secretKeyHint',
+            'enabledMethods', 'maxTransactionAmount', 'threeDsThreshold',
+            'velocityLimitPerMin', 'codMaxAmount', 'blockedBins', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+    }
+
+    // Transactions: owner-isolated with strict state-machine & terminal state locking
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(transactionId)
+        && isValidTransaction(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(transactionId)
+        && isValidTransaction(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().orderId == existing().orderId
+        && incoming().amount == existing().amount
+        && incoming().currency == existing().currency
+        && incoming().method == existing().method
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            // Terminal state lock: REFUNDED, BLOCKED, EXPIRED cannot be mutated
+            !(existing().status in ['REFUNDED', 'BLOCKED', 'EXPIRED']) && (
+              // Action: Complete 3DS or capture pending payment
+              (
+                existing().status in ['INITIATED', 'PENDING_3DS'] &&
+                incoming().status in ['CAPTURED', 'FAILED', 'EXPIRED'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'threeDsStatus', 'utr', 'webhookStatus', 'updatedAt'])
+              ) ||
+              // Action: Refund captured payment
+              (
+                existing().status == 'CAPTURED' &&
+                incoming().status == 'REFUNDED' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'webhookStatus', 'updatedAt'])
+              ) ||
+              // Action: Record webhook dispatch status
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['webhookStatus', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Banned Devices: owner-isolated device fingerprint blocklist
+    match /bannedDevices/{deviceId} {
+      allow get: if isValidId(deviceId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(deviceId)
+        && isValidBannedDevice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(deviceId)
+        && isValidBannedDevice(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().fingerprint == existing().fingerprint
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['active', 'reason', 'updatedAt'])
+        );
+      allow delete: if isValidId(deviceId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Webhook Deliveries: append-only immutable audit log
+    match /webhookDeliveries/{deliveryId} {
+      allow get: if isValidId(deliveryId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(deliveryId)
+        && isValidWebhookDelivery(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Read-only admins lookup collection (managed out-of-band)
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow list, write: if false;
+    }
+  }
+}
