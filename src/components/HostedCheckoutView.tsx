@@ -225,9 +225,13 @@ export function HostedCheckoutView({
               : prev
           );
           setBankSmsNotice(
-            data.verifiedBy === 'BANK_ALERT_MATCH'
+            data.verifiedBy === 'BANK_ALERT_MATCH' ||
+              data.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
+              data.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
               ? 'Confirmed automatically via matching Bank Credit Alert!'
-              : 'Confirmed by merchant bank verification.'
+              : data.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+                ? 'Confirmed automatically in Sandbox Auto-Capture mode.'
+                : 'Confirmed by merchant bank verification.'
           );
           onServerSessionsChanged?.();
         } else if (data.status === 'REJECTED') {

@@ -340,9 +340,12 @@ export function ReceiveMoneyView({
     const currencyPrefix =
       session.currency === 'USD' ? 'USD ' : session.currency === 'EUR' ? 'EUR ' : 'Rs. ';
     const amountFormatted = session.amount.toFixed(2);
-    const ref = session.submittedUtr || '434298765432';
+    const ref =
+      session.submittedUtr ||
+      `4342${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const orderSuffix = session.submittedUtr ? '' : ` for ${session.orderId}`;
     setSmsRawText(
-      `${currencyPrefix}${amountFormatted} credited to a/c XX2041 via UPI Ref No ${ref}`
+      `${currencyPrefix}${amountFormatted} credited to a/c XX2041 via UPI Ref No ${ref}${orderSuffix}`
     );
     setIngestFeedback('');
     setIngestError('');
@@ -923,7 +926,7 @@ export function ReceiveMoneyView({
             <code className="font-mono text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded">
               POST /api/v1/bank-alerts/ingest
             </code>
-            . Matching UTR + exact amount automatically confirms the customer&apos;s order and fires your signed webhook.
+            . Matching UTR, Order ID, or exact unambiguous amount automatically confirms open or pending buyer checkouts in real time via SSE and fires your signed webhook.
           </p>
 
           <form onSubmit={handleIngestBankAlert} className="space-y-3">
@@ -1021,7 +1024,15 @@ export function ReceiveMoneyView({
                       <td className="py-2.5 px-3 font-medium">
                         {s.status === 'CONFIRMED' ? (
                           <span className="text-emerald-700">
-                            Confirmed ({s.verifiedBy === 'BANK_ALERT_MATCH' ? 'Auto' : 'Manual'})
+                            Confirmed (
+                            {s.verifiedBy === 'BANK_ALERT_MATCH' ||
+                            s.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
+                            s.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
+                              ? 'Auto'
+                              : s.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+                                ? 'Sandbox'
+                                : 'Manual'}
+                            )
                           </span>
                         ) : s.status === 'PENDING_VERIFICATION' ? (
                           <span className="text-amber-700">Awaiting Bank</span>
@@ -1033,7 +1044,7 @@ export function ReceiveMoneyView({
                       </td>
                       <td className="py-2.5 pl-3 pr-6 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
-                          {s.status === 'PENDING_VERIFICATION' && s.submittedUtr && (
+                          {(s.status === 'PENDING_VERIFICATION' || s.status === 'OPEN') && (
                             <button
                               type="button"
                               onClick={() => handleLoadPendingSms(s)}

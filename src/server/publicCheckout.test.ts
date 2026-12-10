@@ -96,12 +96,34 @@ test('MerchantProfileStore updates validated payout fields and buildDemoStoreHtm
     merchantName: 'Store <script>alert(1)</script>',
     merchantVpa: 'safe.store@okaxis',
     accentColor: '#047857',
+    upiVerificationMode: 'AUTO_CAPTURE',
   });
   assert.equal(updated.merchantVpa, 'safe.store@okaxis');
   assert.equal(updated.accentColor, '#047857');
+  assert.equal(updated.upiVerificationMode, 'AUTO_CAPTURE');
+
+  // Own store inherits sandbox autoCaptureOnUtr when configured
+  const ownCheckout = sanitizePublicCheckoutInput({ amount: 499 }, updated);
+  assert.equal(ownCheckout.ok, true);
+  if (ownCheckout.ok) {
+    assert.equal(ownCheckout.data.autoCaptureOnUtr, true);
+  }
+
+  // Third-party custom upiId override must NEVER inherit merchant sandbox autoCaptureOnUtr
+  const thirdPartyCheckout = sanitizePublicCheckoutInput(
+    { amount: 499, upiId: 'external@okicici' },
+    updated
+  );
+  assert.equal(thirdPartyCheckout.ok, true);
+  if (thirdPartyCheckout.ok) {
+    assert.equal(thirdPartyCheckout.data.autoCaptureOnUtr, false);
+  }
 
   const html = buildDemoStoreHtml(updated);
   assert.equal(html.includes('<script>alert(1)</script>'), false);
   assert.equal(html.includes('data-aegispay-amount="299"'), true);
   assert.equal(html.includes('AegisPay.pay('), true);
+  assert.equal(html.includes('cart-checkout-btn'), true);
+  assert.equal(html.includes('items: cartItems'), true);
 });
+

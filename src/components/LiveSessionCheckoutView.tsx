@@ -21,6 +21,39 @@ interface LiveSessionCheckoutViewProps {
   onExitToConsole?: () => void;
 }
 
+function buildReturnUrlWithReceipt(baseUrl: string, session: LiveServerSessionSummary): string {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    parsed.searchParams.set('aegispay_status', 'confirmed');
+    parsed.searchParams.set('orderId', session.orderId);
+    parsed.searchParams.set('sessionId', session.id);
+    if (session.submittedUtr) {
+      parsed.searchParams.set('utr', session.submittedUtr);
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function verificationSourceLabel(verifiedBy: LiveServerSessionSummary['verifiedBy']): string {
+  switch (verifiedBy) {
+    case 'BANK_ALERT_MATCH':
+      return 'Automatic Bank Alert Match (UTR + Amount)';
+    case 'BANK_ALERT_ORDER_MATCH':
+      return 'Automatic Bank Alert Match (Order ID + Amount)';
+    case 'BANK_ALERT_AMOUNT_MATCH':
+      return 'Automatic Bank Credit Match (Exact Amount)';
+    case 'SANDBOX_AUTO_CAPTURE':
+      return 'Sandbox Instant Auto-Capture';
+    case 'MERCHANT_MANUAL':
+      return 'Merchant Bank Confirmation';
+    default:
+      return 'Verified';
+  }
+}
+
 export function LiveSessionCheckoutView({
   sessionId,
   embedded = false,
@@ -38,13 +71,17 @@ export function LiveSessionCheckoutView({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [redirectCountdown, setRedirectCountdown] = useState<number | null>(null);
+  const [redirectCancelled, setRedirectCancelled] = useState(false);
 
   const notifiedParentRef = useRef(false);
 
   async function fetchSession(silent = false) {
     if (!silent) setLoading(true);
     try {
-      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+        cache: 'no-store',
+      });
       const data = (await res.json()) as LiveServerSessionSummary & { error?: string };
       if (!res.ok) {
         if (!silent) setLoadError(data.error || 'Payment session not found.');
@@ -61,18 +98,60 @@ export function LiveSessionCheckoutView({
     }
   }
 
-  // Initial load
+  // Reset state and load on sessionId change
   useEffect(() => {
+    notifiedParentRef.current = false;
+    setRedirectCountdown(null);
+    setRedirectCancelled(false);
     void fetchSession(false);
   }, [sessionId]);
 
-  // Live auto-polling every 2.5s while awaiting bank verification
+  // Real-time Server-Sent Events (SSE) + fallback polling for BOTH OPEN and PENDING_VERIFICATION
+  // so payments auto-complete immediately whether or not the buyer typed a UTR
   useEffect(() => {
-    if (!session || session.status !== 'PENDING_VERIFICATION') return;
-    const id = window.setInterval(() => {
+    if (!session) return;
+    if (session.status !== 'OPEN' && session.status !== 'PENDING_VERIFICATION') return;
+
+    let eventSource: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof window.EventSource === 'function') {
+      try {
+        eventSource = new window.EventSource(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`
+        );
+        eventSource.addEventListener('session', (event) => {
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as LiveServerSessionSummary;
+            if (payload && payload.id === sessionId) {
+              setSession(payload);
+            }
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        eventSource = null;
+      }
+    }
+
+    const pollId = window.setInterval(() => {
       void fetchSession(true);
-    }, 2500);
-    return () => window.clearInterval(id);
+    }, 2000);
+
+    // Immediately re-check when a mobile customer switches back from their UPI app
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchSession(true);
+      }
+    };
+    window.addEventListener('focus', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
+
+    return () => {
+      eventSource?.close();
+      window.clearInterval(pollId);
+      window.removeEventListener('focus', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
+    };
   }, [session?.status, sessionId]);
 
   // Notify host website iframe parent when embedded via /sdk/aegispay.js
@@ -103,6 +182,33 @@ export function LiveSessionCheckoutView({
       }
     }
   }, [embedded, session]);
+
+  const safeReturnUrl =
+    session?.returnUrl && session.status === 'CONFIRMED'
+      ? buildReturnUrlWithReceipt(session.returnUrl, session)
+      : session?.returnUrl && /^https?:\/\//i.test(session.returnUrl)
+        ? session.returnUrl
+        : '';
+
+  // Auto-redirect back to merchant's shopping store thank-you page after confirmation (non-embedded)
+  useEffect(() => {
+    if (embedded || !session || session.status !== 'CONFIRMED' || !safeReturnUrl || redirectCancelled) {
+      return;
+    }
+    setRedirectCountdown(3);
+    const interval = window.setInterval(() => {
+      setRedirectCountdown((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(interval);
+          window.location.assign(safeReturnUrl);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [embedded, session?.status, safeReturnUrl, redirectCancelled]);
 
   function copyWithFeedback(key: string, value: string) {
     if (!value) return;
@@ -147,8 +253,10 @@ export function LiveSessionCheckoutView({
   }
 
   const hasBankTransfer = Boolean(session?.payoutAccountNumber && session?.payoutBankName);
-  const safeReturnUrl =
-    session?.returnUrl && /^https?:\/\//i.test(session.returnUrl) ? session.returnUrl : '';
+  const isAutoVerified =
+    session?.verifiedBy === 'BANK_ALERT_MATCH' ||
+    session?.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
+    session?.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH';
 
   return (
     <div
@@ -224,9 +332,11 @@ export function LiveSessionCheckoutView({
                         Payment Confirmed &amp; Verified
                       </h1>
                       <p className="text-sm text-slate-600 mt-1">
-                        {session.verifiedBy === 'BANK_ALERT_MATCH'
+                        {isAutoVerified
                           ? `Your transfer of ${formatCurrency(session.amount, session.currency)} was automatically verified against the merchant's incoming bank credit alert.`
-                          : `Your transfer of ${formatCurrency(session.amount, session.currency)} has been verified and confirmed by ${session.merchantName}.`}
+                          : session.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+                            ? `Your sandbox test payment of ${formatCurrency(session.amount, session.currency)} was auto-captured.`
+                            : `Your transfer of ${formatCurrency(session.amount, session.currency)} has been verified and confirmed by ${session.merchantName}.`}
                       </p>
                     </div>
                   </div>
@@ -245,12 +355,26 @@ export function LiveSessionCheckoutView({
                     <div className="py-2.5 flex justify-between gap-4">
                       <dt className="text-slate-500">Verification Source</dt>
                       <dd className="font-mono text-xs text-emerald-700 font-medium">
-                        {session.verifiedBy === 'BANK_ALERT_MATCH'
-                          ? 'Real-Time Bank Alert Match'
-                          : 'Merchant Bank Confirmation'}
+                        {verificationSourceLabel(session.verifiedBy)}
                       </dd>
                     </div>
                   </dl>
+
+                  {!embedded && safeReturnUrl && redirectCountdown !== null && !redirectCancelled && (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center justify-between gap-3 text-xs text-emerald-800">
+                      <span>
+                        Returning to {session.merchantName} in{' '}
+                        <strong className="font-mono">{redirectCountdown}s</strong>...
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRedirectCancelled(true)}
+                        className="font-medium underline hover:text-emerald-950"
+                      >
+                        Stay on receipt
+                      </button>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-3">
                     {safeReturnUrl && (
@@ -300,17 +424,17 @@ export function LiveSessionCheckoutView({
                   </div>
                 </div>
               ) : session.status === 'PENDING_VERIFICATION' ? (
-                /* STATE 3: LIVE POLLING FOR BANK CONFIRMATION */
+                /* STATE 3: LIVE AUTO-VERIFICATION STREAM */
                 <div className="space-y-6 py-2">
                   <div className="flex items-start gap-3">
                     <Clock className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
                     <div>
                       <h1 className="text-lg font-semibold text-slate-900">
-                        Waiting for Bank Confirmation
+                        Waiting for Automatic Bank Confirmation
                       </h1>
                       <p className="text-sm text-slate-600 mt-1">
                         UTR <span className="font-mono font-semibold text-slate-900">{session.submittedUtr}</span>{' '}
-                        has been received. This page checks automatically every few seconds and will confirm as soon as the bank credit alert arrives or the merchant approves receipt.
+                        has been received. This screen updates automatically the instant the merchant&apos;s bank credit alert matches or the payment is approved.
                       </p>
                     </div>
                   </div>
@@ -355,7 +479,7 @@ export function LiveSessionCheckoutView({
                   </div>
                 </div>
               ) : (
-                /* STATE 4: OPEN CHECKOUT FORM */
+                /* STATE 4: OPEN CHECKOUT FORM (with live SSE auto-complete listener active) */
                 <form onSubmit={handleSubmitUtr} className="space-y-5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-100">
                     <div>
@@ -530,11 +654,16 @@ export function LiveSessionCheckoutView({
                     </div>
                   )}
 
-                  {/* UTR Submission */}
+                  {/* UTR Submission + Automatic Detection Note */}
                   <div className="pt-4 border-t border-slate-200 space-y-2.5">
-                    <label htmlFor="live-utr-input" className="block text-xs font-medium text-slate-700">
-                      12-Digit Bank UTR / RRN Reference Number
-                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="live-utr-input" className="block text-xs font-medium text-slate-700">
+                        12-Digit Bank UTR / RRN Reference Number
+                      </label>
+                      <span className="text-[11px] font-medium text-emerald-700">
+                        Auto-detecting bank confirmation
+                      </span>
+                    </div>
                     <div className="flex flex-col sm:flex-row gap-3">
                       <input
                         id="live-utr-input"
@@ -555,7 +684,7 @@ export function LiveSessionCheckoutView({
                       </button>
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      After paying in your UPI or banking app, paste the 12-digit UTR above. Duplicate or reused UTRs are automatically blocked.
+                      Pay via UPI QR or Bank Transfer. This page auto-completes as soon as the merchant&apos;s bank credit arrives—or paste your 12-digit UTR above for instant matching.
                     </p>
                   </div>
                 </form>

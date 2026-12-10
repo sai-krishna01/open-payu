@@ -388,6 +388,7 @@ function GatewayConsole() {
           payoutAccountNumber: next.payoutAccountNumber,
           payoutIfscOrSwift: next.payoutIfscOrSwift,
           webhookUrl: next.webhookUrl,
+          upiVerificationMode: next.upiVerificationMode,
         }),
       });
     } catch {

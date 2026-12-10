@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react';
 import {
+  BookOpen,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
+  Lock,
   Play,
   RefreshCw,
   ShieldCheck,
+  ShoppingBag,
   Smartphone,
   Terminal,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { merchantApiFetch, type LiveServerSessionSummary } from '../lib/consoleApi';
 import { formatCurrency } from '../lib/paymentEngine';
@@ -25,20 +29,22 @@ interface ZeroKeyIntegrationSectionProps {
   onServerSessionsChanged?: () => void;
 }
 
-type IntegrationTab = 'html' | 'js' | 'link' | 'mobile' | 'iframe' | 'bank';
+type IntegrationTab = 'shop' | 'html' | 'js' | 'mobile' | 'backend' | 'link' | 'bank';
 
 interface AegisPayWindow {
   AegisPay?: {
     pay: (opts: {
-      amount: number;
+      amount?: number;
+      items?: { name: string; price: number; quantity?: number }[];
       currency?: string;
       description?: string;
       upiId?: string;
       merchantName?: string;
       accentColor?: string;
       returnUrl?: string;
+      autoClose?: boolean;
       onSessionCreated?: (session: LiveServerSessionSummary) => void;
-      onSuccess?: (receipt: { orderId?: string; utr?: string }) => void;
+      onSuccess?: (receipt: { orderId?: string; utr?: string; verifiedBy?: string }) => void;
       onRejected?: (receipt: { orderId?: string; utr?: string }) => void;
       onClose?: () => void;
     }) => Promise<unknown>;
@@ -51,6 +57,64 @@ interface WorkbenchEvent {
   type: 'info' | 'success' | 'error';
   message: string;
 }
+
+const PLATFORM_TABS: { id: IntegrationTab; label: string }[] = [
+  { id: 'shop', label: 'Shopping & Cart' },
+  { id: 'html', label: 'HTML / No-Code' },
+  { id: 'js', label: 'React / Next.js' },
+  { id: 'mobile', label: 'Mobile Apps' },
+  { id: 'backend', label: 'Backend API' },
+  { id: 'link', label: 'Links & Iframe' },
+  { id: 'bank', label: 'Auto-Verify SMS' },
+];
+
+const TAB_GUIDANCE: Record<
+  IntegrationTab,
+  { title: string; summary: string; keyRequirement: string }
+> = {
+  shop: {
+    title: 'Online Stores, Carts, Food Delivery, Ticket Bookings & Marketplaces',
+    summary:
+      'Pass your cart line items directly to AegisPay.pay({ items }). The SDK totals the cart, opens a secure checkout modal, listens via real-time SSE, and triggers onSuccess or redirects to returnUrl automatically once paid.',
+    keyRequirement: 'Zero API keys in frontend',
+  },
+  html: {
+    title: 'Plain HTML, WordPress, WooCommerce, Shopify, Webflow, Wix & Squarespace',
+    summary:
+      'Add one <script> tag and data-aegispay-* attributes to any button. Works without writing JavaScript, without exposing secrets, and without running a backend.',
+    keyRequirement: 'Zero API keys · Zero JS',
+  },
+  js: {
+    title: 'React, Next.js, Vue, Svelte, Angular & Single-Page Apps',
+    summary:
+      'Trigger checkout from any click handler with AegisPay.pay() and optionally monitor real-time server events with AegisPay.watchSession().',
+    keyRequirement: 'Zero API keys in client bundle',
+  },
+  mobile: {
+    title: 'Flutter, React Native, Android (Chrome Custom Tabs) & iOS (SafariViewController)',
+    summary:
+      'Create a server-locked checkout session via POST /api/v1/public/checkout, launch session.upiUri or session.checkoutUrl, and subscribe to real-time SSE or status polling.',
+    keyRequirement: 'Zero secrets embedded in APK / IPA',
+  },
+  backend: {
+    title: 'Custom Backends, Subscriptions, SaaS & Order Fulfillment Servers',
+    summary:
+      'Read GATEWAY_API_KEY and GATEWAY_WEBHOOK_SECRET strictly from server environment variables (process.env). Never commit keys to Git or send them to browsers.',
+    keyRequirement: 'Server-side process.env only',
+  },
+  link: {
+    title: 'WhatsApp, Email Invoices, Instagram Bio, Telegram & Inline Checkout Iframes',
+    summary:
+      'Share an instant zero-key checkout link or embed the verified checkout page directly inside your existing checkout layout.',
+    keyRequirement: 'Zero API keys · No build step',
+  },
+  bank: {
+    title: 'Automatic Real-Time Payment Completion (Bank Credit SMS & Email Forwarding)',
+    summary:
+      'Forward real bank credit SMS/email notifications to POST /api/v1/bank-alerts/ingest. Matching UTR, Order ID, or unambiguous exact amount auto-confirms open buyer checkouts instantly via SSE.',
+    keyRequirement: 'Bridge secret stored only on server + forwarder app',
+  },
+};
 
 function escapeAttr(val: string): string {
   return val
@@ -68,6 +132,15 @@ function generateSampleUtr(): string {
   return `4342${Math.floor(10000000 + Math.random() * 89999999)}`;
 }
 
+function formatVerificationBadge(source?: LiveServerSessionSummary['verifiedBy']): string {
+  if (source === 'BANK_ALERT_MATCH') return 'Auto-Verified (Bank UTR)';
+  if (source === 'BANK_ALERT_ORDER_MATCH') return 'Auto-Verified (Bank Order ID)';
+  if (source === 'BANK_ALERT_AMOUNT_MATCH') return 'Auto-Verified (Bank Amount)';
+  if (source === 'SANDBOX_AUTO_CAPTURE') return 'Auto-Captured (Sandbox)';
+  if (source === 'MERCHANT_MANUAL') return 'Confirmed (Merchant)';
+  return 'Verified';
+}
+
 export function ZeroKeyIntegrationSection({
   config,
   brandName,
@@ -82,7 +155,7 @@ export function ZeroKeyIntegrationSection({
   const [returnUrl, setReturnUrl] = useState('');
   const [includeExplicitUpi, setIncludeExplicitUpi] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<IntegrationTab>('html');
+  const [activeTab, setActiveTab] = useState<IntegrationTab>('shop');
   const [copiedKey, setCopiedKey] = useState('');
   const [launchingModal, setLaunchingModal] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
@@ -119,10 +192,33 @@ export function ZeroKeyIntegrationSection({
     ]);
   }
 
-  // Poll active workbench session every 2s & listen to real postMessage SDK callbacks from iframe
+  // Real-time SSE + fallback polling + postMessage SDK callbacks for the live workbench
   useEffect(() => {
     if (!workbenchSession) return;
     const sessionId = workbenchSession.id;
+
+    const applyUpdate = (latest: LiveServerSessionSummary) => {
+      setWorkbenchSession((prev) => {
+        if (
+          prev &&
+          prev.status !== 'PENDING_VERIFICATION' &&
+          latest.status === 'PENDING_VERIFICATION'
+        ) {
+          pushEvent(
+            'info',
+            `Buyer submitted UTR ${latest.submittedUtr} — awaiting automatic bank credit match or approval.`
+          );
+          onServerSessionsChanged?.();
+        } else if (prev && prev.status !== 'CONFIRMED' && latest.status === 'CONFIRMED') {
+          pushEvent(
+            'success',
+            `Real-time SSE confirmed ${latest.orderId} via ${formatVerificationBadge(latest.verifiedBy)} (UTR: ${latest.submittedUtr || 'verified'}).`
+          );
+          onServerSessionsChanged?.();
+        }
+        return latest;
+      });
+    };
 
     const handleMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
@@ -149,32 +245,41 @@ export function ZeroKeyIntegrationSection({
 
     window.addEventListener('message', handleMessage);
 
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`
+        );
+        eventSource.addEventListener('session', (evt) => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent<string>).data) as LiveServerSessionSummary;
+            if (parsed && parsed.id === sessionId) {
+              applyUpdate(parsed);
+            }
+          } catch {
+            // Ignore malformed SSE payload
+          }
+        });
+      } catch {
+        eventSource = null;
+      }
+    }
+
     const pollId = window.setInterval(async () => {
       try {
         const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
         if (!res.ok) return;
         const latest = (await res.json()) as LiveServerSessionSummary;
-        setWorkbenchSession((prev) => {
-          if (
-            prev &&
-            prev.status !== 'PENDING_VERIFICATION' &&
-            latest.status === 'PENDING_VERIFICATION'
-          ) {
-            pushEvent(
-              'info',
-              `Customer submitted UTR ${latest.submittedUtr} — awaiting bank credit match or manual approval.`
-            );
-            onServerSessionsChanged?.();
-          }
-          return latest;
-        });
+        applyUpdate(latest);
       } catch {
         // Ignore transient poll errors
       }
-    }, 2000);
+    }, 2500);
 
     return () => {
       window.removeEventListener('message', handleMessage);
+      if (eventSource) eventSource.close();
       window.clearInterval(pollId);
     };
   }, [workbenchSession?.id]);
@@ -195,15 +300,47 @@ export function ZeroKeyIntegrationSection({
   const directCheckoutUrl = `${liveOrigin}/?${directCheckoutParams.toString()}`;
   const iframeCheckoutUrl = `${directCheckoutUrl}&embed=1`;
 
+  const cartItemPrimary = Math.max(1, Math.round(numericAmount * 0.7));
+  const cartItemSecondary = Math.max(1, numericAmount - cartItemPrimary);
+
   const snippets: Record<IntegrationTab, string> = {
-    html: `<!-- Works in ANY website (Plain HTML, WordPress, Webflow, Wix, Shopify) — ZERO API keys needed -->
+    shop: `<!-- Shopping Cart / E-Commerce Checkout (Shopify, WooCommerce, Custom Storefronts) -->
+<!-- ZERO API keys or secrets required in your storefront code -->
+<script src="${liveOrigin}/sdk/aegispay.js"></script>
+<script>
+  async function checkoutShoppingCart(cartItems, orderId) {
+    // cartItems example: [{ name: '${escapeJs(safeDesc)}', price: ${cartItemPrimary}, quantity: 1 }, { name: 'Express Delivery', price: ${cartItemSecondary}, quantity: 1 }]
+    await window.AegisPay.pay({
+      items: cartItems,
+      currency: '${currency}',
+      orderId: orderId, // e.g. 'ORD_' + Date.now()${
+        includeExplicitUpi
+          ? `\n      upiId: '${escapeJs(activeVpa)}',\n      merchantName: '${escapeJs(safeBrand)}',`
+          : ''
+      }${safeReturn ? `\n      returnUrl: '${escapeJs(safeReturn)}',` : ''}
+      autoClose: true,
+      autoCloseDelayMs: 2200,
+      onSuccess: (receipt) => {
+        // Fires automatically in real time as soon as bank credit alert or merchant confirms
+        // Safe to clear cart & show confirmation screen (verify on your server for high-value fulfillment)
+        console.log('Order paid & verified:', receipt.orderId, receipt.utr, receipt.verifiedBy);
+      },
+      onRejected: (receipt) => {
+        console.warn('Payment rejected for order:', receipt.orderId);
+      }
+    });
+  }
+</script>`,
+
+    html: `<!-- Works in Plain HTML, WordPress, Webflow, Wix, Squarespace, Shopify — ZERO API keys & ZERO JS -->
 <script src="${liveOrigin}/sdk/aegispay.js"></script>
 
 <button
   type="button"
   data-aegispay-amount="${numericAmount}"
   data-aegispay-currency="${currency}"
-  data-aegispay-description="${escapeAttr(safeDesc)}"${
+  data-aegispay-description="${escapeAttr(safeDesc)}"
+  data-aegispay-auto-close="true"${
     includeExplicitUpi
       ? `\n  data-aegispay-upi="${escapeAttr(activeVpa)}"\n  data-aegispay-merchant="${escapeAttr(safeBrand)}"`
       : ''
@@ -212,62 +349,101 @@ export function ZeroKeyIntegrationSection({
   ${escapeAttr(safeLabel)}
 </button>`,
 
-    js: `<!-- Drop into Vanilla JS, React, Next.js, Vue, or Svelte — ZERO API keys & ZERO backend required -->
-<script src="${liveOrigin}/sdk/aegispay.js"></script>
-<script>
-  // Call this inside any button onClick handler:
-  async function startPayment() {
-    await window.AegisPay.pay({
-      amount: ${numericAmount},
+    js: `// React / Next.js / Vue / Svelte — ZERO API keys in client bundle
+// Load <script src="${liveOrigin}/sdk/aegispay.js" async></script> in index.html or layout.tsx
+
+export function PayNowButton({ orderId, amount = ${numericAmount} }) {
+  async function handlePay() {
+    const res = await window.AegisPay.pay({
+      amount,
       currency: '${currency}',
+      orderId,
       description: '${escapeJs(safeDesc)}',${
         includeExplicitUpi
           ? `\n      upiId: '${escapeJs(activeVpa)}',\n      merchantName: '${escapeJs(safeBrand)}',`
           : ''
       }${safeReturn ? `\n      returnUrl: '${escapeJs(safeReturn)}',` : ''}
+      autoClose: true,
       onSuccess: (receipt) => {
-        // Fired only after real bank alert match or merchant confirmation
-        console.log('Verified payment!', receipt.orderId, receipt.utr);
+        // Auto-completed in real time via SSE bank match or merchant confirmation
+        console.log('Verified receipt:', receipt.orderId, receipt.utr);
       },
-      onClose: () => {
-        console.log('Checkout modal closed');
-      }
     });
+
+    // Optional: subscribe to live session events even if modal is dismissed
+    if (res?.session?.id) {
+      const stop = window.AegisPay.watchSession(res.session.id, {
+        onSuccess: (s) => console.log('Confirmed:', s.orderId, s.submittedUtr),
+      });
+      return stop;
+    }
   }
-</script>`,
 
-    link: `# No code required — paste this instant link into WhatsApp, Email, Instagram Bio, or any <a href="...">:
-${directCheckoutUrl}
+  return <button type="button" onClick={handlePay}>${escapeAttr(safeLabel)}</button>;
+}`,
 
-# Example HTML Link:
-<a href="${escapeAttr(directCheckoutUrl)}">${escapeAttr(safeLabel)}</a>`,
+    mobile: `// Flutter, React Native, Android (Chrome Custom Tabs) & iOS (SFSafariViewController)
+// ZERO API keys or secrets embedded inside your mobile binary!
 
-    mobile: `// Works in Flutter, React Native, Android (Chrome Custom Tabs), and iOS (SFSafariViewController)
-// ZERO API keys required!
-
-// Step 1: Create a server-verified checkout session directly from your mobile app:
+// 1. Create a server-locked payment session directly from the mobile app:
 const res = await fetch('${liveOrigin}/api/v1/public/checkout', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     amount: ${numericAmount},
     currency: '${currency}',
+    orderId: 'APP_' + Date.now(),
     description: '${escapeJs(safeDesc)}'${
       includeExplicitUpi ? `,\n    upiId: '${escapeJs(activeVpa)}'` : ''
     }
-  })
+  }),
 });
 const session = await res.json();
 
-// Step 2: Open session.checkoutUrl in WebView / Custom Tabs (or launch session.upiUri in UPI apps):
-//   WebView URL: session.checkoutUrl
-//   Direct UPI Intent: session.upiUri
+// 2. Launch UPI app directly (Android/iOS deep link) OR open hosted checkout:
+//    UPI Deep-Link: session.upiUri
+//    WebView / Custom Tab: session.checkoutUrl
 
-// Step 3: Poll verification status with ZERO keys until status === 'CONFIRMED':
-const check = await fetch('${liveOrigin}/api/v1/sessions/' + session.id);
-const status = await check.json(); // 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED'`,
+// 3. Auto-complete in real time via SSE stream (or poll GET /api/v1/sessions/:id on app resume):
+//    SSE Stream: ${liveOrigin}/api/v1/sessions/{session.id}/events
+const statusRes = await fetch('${liveOrigin}/api/v1/sessions/' + encodeURIComponent(session.id));
+const latest = await statusRes.json(); // status: 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED'`,
 
-    iframe: `<!-- Embed verified checkout directly inline on any checkout page (ZERO API keys) -->
+    backend: `// Server-Only Backend Integration (Node.js / Express / Next.js Route Handler)
+// SECURITY: Store secrets ONLY in your hosting provider's environment variables — NEVER in frontend code or Git!
+import crypto from 'node:crypto';
+
+// 1. Create a locked order session from your server (optional if using Zero-Key SDK):
+export async function createServerOrder(orderId, amount) {
+  const res = await fetch('${liveOrigin}/api/v1/sessions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.GATEWAY_API_KEY, // Loaded from server env ONLY
+    },
+    body: JSON.stringify({ orderId, amount, currency: '${currency}', description: '${escapeJs(safeDesc)}' }),
+  });
+  return res.json();
+}
+
+// 2. Verify outbound HMAC-SHA256 webhooks on your backend before fulfilling orders:
+export function verifyAegisPayWebhook(rawBody, timestampHeader, signatureHeader) {
+  const secret = process.env.GATEWAY_WEBHOOK_SECRET; // Loaded from server env ONLY
+  if (!secret || !timestampHeader || !signatureHeader) return false;
+  const expected = 'sha256=' + crypto
+    .createHmac('sha256', secret)
+    .update(timestampHeader + '.' + rawBody)
+    .digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signatureHeader, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}`,
+
+    link: `# Option A — Instant Payment Link (WhatsApp, Email, Instagram Bio, Telegram, SMS)
+# ZERO API keys · Opens live auto-verifying checkout:
+${directCheckoutUrl}
+
+# Option B — Inline Iframe Embed (drop inside any checkout page):
 <iframe
   src="${escapeAttr(iframeCheckoutUrl)}"
   title="AegisPay Verified Checkout"
@@ -275,16 +451,21 @@ const status = await check.json(); // 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRM
   allow="clipboard-write"
 ></iframe>`,
 
-    bank: `# Optional: Auto-confirm zero-key website payments automatically when your bank credits arrive
-# Forward bank credit SMS/Email notifications (Android SMS Forwarder / Tasker / MacroDroid):
+    bank: `# Automatic Real-Time Payment Completion — Zero Manual Approval Needed!
+# Configure Android SMS Forwarder / MacroDroid / Tasker / Gmail Apps Script to POST incoming bank credit alerts:
+#
+# Matching order (automatic):
+#   1) Exact 12-digit UTR + exact amount
+#   2) Order ID (e.g. ORD_...) + exact amount  (auto-completes even if buyer never typed a UTR!)
+#   3) Single unambiguous open checkout matching exact amount + currency
+#
+# SECURITY: Set BANK_BRIDGE_SECRET in your server environment and in your private phone forwarder ONLY.
 curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
   -H "X-AegisPay-Bridge-Secret: YOUR_BANK_BRIDGE_SECRET" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "rawText": "Rs. ${numericAmount}.00 credited to a/c XX2041 via UPI Ref No 434298765432"
-  }'
-
-# Or confirm manually in Receive Money -> Live Verified Payment Sessions (zero setup required).`,
+    "rawText": "Rs. ${numericAmount}.00 credited to a/c XX2041 via UPI Ref No 434298765432 for ORD_1042"
+  }'`,
   };
 
   function copyText(text: string, id: string) {
@@ -297,7 +478,6 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
     setWorkbenchLoading(true);
     setLiveStatus('');
     try {
-      // Zero-API-key public checkout creation — identical to what any external website runs
       const res = await fetch('/api/v1/public/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -329,7 +509,7 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
             second: '2-digit',
           }),
           type: 'info',
-          message: `Zero-key session ${session.id} (${session.orderId}) created via POST /api/v1/public/checkout.`,
+          message: `Zero-key session ${session.id} (${session.orderId}) created. SSE auto-detection active.`,
         },
       ]);
       onServerSessionsChanged?.();
@@ -340,21 +520,30 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
     }
   }
 
-  async function handleWorkbenchBankSms() {
+  async function handleWorkbenchBankSms(mode: 'order-auto' | 'utr-match') {
     if (!workbenchSession) return;
     setWorkbenchBusy(true);
     try {
-      const targetUtr = workbenchSession.submittedUtr || workbenchSampleUtr;
+      const targetUtr =
+        mode === 'order-auto'
+          ? generateSampleUtr()
+          : workbenchSession.submittedUtr || workbenchSampleUtr;
       const prefix =
         workbenchSession.currency === 'USD'
           ? 'USD '
           : workbenchSession.currency === 'EUR'
             ? 'EUR '
             : 'Rs. ';
-      const sms = `${prefix}${workbenchSession.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${targetUtr}`;
+      const sms =
+        mode === 'order-auto'
+          ? `${prefix}${workbenchSession.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${targetUtr} for ${workbenchSession.orderId}`
+          : `${prefix}${workbenchSession.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${targetUtr}`;
       const res = await merchantApiFetch('/api/v1/bank-alerts/ingest', {
         method: 'POST',
-        body: JSON.stringify({ rawText: sms }),
+        body: JSON.stringify({
+          rawText: sms,
+          orderId: mode === 'order-auto' ? workbenchSession.orderId : undefined,
+        }),
       });
       const data = (await res.json()) as {
         matched?: boolean;
@@ -369,12 +558,12 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
         setWorkbenchSession(data.confirmedSession);
         pushEvent(
           'success',
-          `Bank SMS matched (${prefix}${workbenchSession.amount.toFixed(2)} · UTR ${targetUtr}) -> Session auto-confirmed!`
+          `Bank SMS matched (${prefix}${workbenchSession.amount.toFixed(2)} · UTR ${targetUtr}) -> Auto-completed via ${formatVerificationBadge(data.confirmedSession.verifiedBy)}!`
         );
       } else {
         pushEvent(
           'info',
-          `Bank SMS pre-logged for UTR ${targetUtr}. Now submit ${targetUtr} in the left checkout to see instant auto-confirmation!`
+          `Bank SMS pre-logged for UTR ${targetUtr}. Submit ${targetUtr} in the buyer checkout on the left to watch instant matching.`
         );
       }
       onServerSessionsChanged?.();
@@ -444,15 +633,16 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
         merchantName: safeBrand,
         accentColor,
         returnUrl: safeReturn || undefined,
+        autoClose: true,
         onSessionCreated: (created) => {
           onServerSessionsChanged?.();
           setLiveStatus(
-            `Zero-key modal opened for ${created.orderId} (${created.id}). Use "Test End-to-End Flow" to trigger Bank SMS auto-confirmation side-by-side.`
+            `Zero-key modal opened for ${created.orderId} (${created.id}). Use "Test End-to-End Payment" to watch real-time auto-verification side-by-side.`
           );
         },
         onSuccess: (receipt) => {
           setLiveStatus(
-            `Zero-key checkout confirmed! Order ${receipt.orderId || 'verified'} · Bank UTR: ${receipt.utr || 'confirmed'}.`
+            `Zero-key checkout auto-confirmed! Order ${receipt.orderId || 'verified'} · Bank UTR: ${receipt.utr || 'confirmed'}.`
           );
           onServerSessionsChanged?.();
         },
@@ -469,23 +659,25 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
     }
   }
 
+  const activeGuidance = TAB_GUIDANCE[activeTab];
+
   return (
     <section
-      aria-label="Zero-key website and app integration builder"
+      aria-label="Universal zero-key website, shopping, and app integration builder"
       className="bg-white border border-slate-200 rounded-xl overflow-hidden"
     >
       {/* Header */}
       <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-start justify-between gap-4">
         <div className="max-w-2xl">
           <h2 className="text-lg font-semibold text-slate-900">
-            Integrate Into Any Website or App — Zero API Keys Required
+            Universal Payment Integration — Shopping, Websites &amp; Mobile Apps
           </h2>
           <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-            Copy and paste into plain HTML, React, Next.js, WordPress, Shopify, or Android/iOS/Flutter apps with no API keys, no secret tokens, and no backend server. Payments settle directly to{' '}
+            Integrate into shopping carts, Shopify, WordPress, plain HTML, React/Next.js, Flutter/React Native, or backend servers without exposing API keys or secrets. Payments settle directly to{' '}
             <code className="font-mono text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded">
               {activeVpa}
-            </code>
-            .
+            </code>{' '}
+            and auto-complete in real time via SSE.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -511,8 +703,9 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
             href="/demo-store.html"
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
           >
-            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-            Live HTML Demo Store
+            <ShoppingBag className="w-3.5 h-3.5" aria-hidden="true" />
+            Live Shopping Demo
+            <ExternalLink className="w-3 h-3 text-slate-400" aria-hidden="true" />
           </a>
         </div>
       </div>
@@ -523,10 +716,10 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Interactive End-to-End Verification Tester ({workbenchSession.orderId})
+                Interactive Auto-Verification Tester ({workbenchSession.orderId})
               </h3>
               <p className="text-xs text-slate-600 mt-0.5">
-                Submit a 12-digit UTR in the buyer checkout on the left, then trigger a real Bank Credit SMS or Manual Approval on the right to watch live confirmation and SDK callbacks fire.
+                Click &ldquo;Auto-Verify via Bank SMS (No UTR Needed)&rdquo; on the right to watch the buyer checkout on the left auto-complete in real time via SSE, or test UTR submission.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -598,9 +791,17 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
                   <div className="py-1.5 flex justify-between gap-3">
                     <dt className="text-slate-500">Submitted Buyer UTR</dt>
                     <dd className="font-mono font-semibold text-slate-900">
-                      {workbenchSession.submittedUtr || 'Waiting for buyer...'}
+                      {workbenchSession.submittedUtr || 'Optional (Auto-detect active)'}
                     </dd>
                   </div>
+                  {workbenchSession.status === 'CONFIRMED' && (
+                    <div className="py-1.5 flex justify-between gap-3">
+                      <dt className="text-slate-500">Verification Source</dt>
+                      <dd className="font-medium text-emerald-700">
+                        {formatVerificationBadge(workbenchSession.verifiedBy)}
+                      </dd>
+                    </div>
+                  )}
                   <div className="py-1.5 flex justify-between gap-3 items-center">
                     <dt className="text-slate-500">Sample Test UTR</dt>
                     <dd className="flex items-center gap-1.5 font-mono text-slate-800">
@@ -622,15 +823,25 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
                       <button
                         type="button"
                         disabled={workbenchBusy}
-                        onClick={() => void handleWorkbenchBankSms()}
+                        onClick={() => void handleWorkbenchBankSms('order-auto')}
                         className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50"
                       >
-                        <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+                        <Zap className="w-3.5 h-3.5" aria-hidden="true" />
                         {workbenchBusy
-                          ? 'Matching Bank Credit...'
-                          : workbenchSession.submittedUtr
-                            ? `Send Matching Bank SMS (UTR ${workbenchSession.submittedUtr})`
-                            : `Pre-Log Bank SMS (UTR ${workbenchSampleUtr})`}
+                          ? 'Auto-Confirming...'
+                          : 'Auto-Verify via Bank SMS (No UTR Needed)'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={workbenchBusy}
+                        onClick={() => void handleWorkbenchBankSms('utr-match')}
+                        className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+                        {workbenchSession.submittedUtr
+                          ? `Match Buyer UTR SMS (${workbenchSession.submittedUtr})`
+                          : `Pre-Log UTR SMS (${workbenchSampleUtr})`}
                       </button>
 
                       <div className="grid grid-cols-2 gap-2">
@@ -758,27 +969,24 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
             className="accent-blue-700"
           />
           <span>
-            Include explicit UPI ID (<span className="font-mono text-slate-800">{activeVpa}</span>) inside the snippet (useful if hosting multiple stores on one gateway)
+            Include explicit UPI ID (<span className="font-mono text-slate-800">{activeVpa}</span>) inside the snippet (useful when powering multiple stores from one gateway)
           </span>
         </label>
       </div>
 
       {/* Platform Tabs + Copy Button */}
       <div className="px-6 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-          {(
-            [
-              { id: 'html', label: 'HTML Button (0 JS)' },
-              { id: 'js', label: 'JS / React / Next.js' },
-              { id: 'link', label: 'Direct Link' },
-              { id: 'mobile', label: 'Mobile App' },
-              { id: 'iframe', label: 'Inline Iframe' },
-              { id: 'bank', label: 'Auto-Verify SMS' },
-            ] as const
-          ).map((tab) => (
+        <div
+          role="tablist"
+          aria-label="Integration platform snippets"
+          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+        >
+          {PLATFORM_TABS.map((tab) => (
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
               onClick={() => setActiveTab(tab.id)}
               className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 activeTab === tab.id
@@ -810,6 +1018,18 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
         </button>
       </div>
 
+      {/* Active Platform Context Banner */}
+      <div className="px-6 py-3 bg-white border-b border-slate-100 flex flex-wrap items-start justify-between gap-3">
+        <div className="max-w-3xl">
+          <p className="text-xs font-semibold text-slate-900">{activeGuidance.title}</p>
+          <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{activeGuidance.summary}</p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-medium text-emerald-700 shrink-0">
+          <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+          {activeGuidance.keyRequirement}
+        </span>
+      </div>
+
       {liveStatus && (
         <div className="px-6 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs font-medium text-emerald-800 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -822,35 +1042,52 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
         <code>{snippets[activeTab]}</code>
       </pre>
 
-      {/* How Zero-Key Security Works */}
-      <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600">
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold text-slate-900">1. Zero Keys in Frontend Code</p>
-            <p className="mt-0.5 leading-relaxed">
-              Your site simply starts a checkout session via <code className="font-mono">/sdk/aegispay.js</code> — no secret keys to leak or manage.
-            </p>
-          </div>
+      {/* Step-by-Step Setup & Zero-Leak Security Guide */}
+      <div className="px-6 py-5 bg-slate-50 border-t border-slate-200 space-y-4">
+        <div className="flex items-center gap-2">
+          <BookOpen className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            Step-by-Step Setup &amp; Zero-Leak Security Guide
+          </h3>
         </div>
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold text-slate-900">2. Direct-to-Bank Settlement</p>
-            <p className="mt-0.5 leading-relaxed">
-              Funds move straight to your saved UPI ID or bank account with 0% gateway fees and unique UTR anti-replay checks.
+
+        <ol className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs text-slate-600">
+          <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
+            <p className="font-semibold text-slate-900">1. Save Your Payout Account</p>
+            <p className="leading-relaxed">
+              Open <strong className="text-slate-800">Receive Money</strong> and save your real UPI ID or bank account. Keep <strong className="text-slate-800">Bank SMS / Manual</strong> verification enabled for live production orders.
             </p>
-          </div>
-        </div>
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold text-slate-900">3. Tamper-Proof Confirmation</p>
-            <p className="mt-0.5 leading-relaxed">
-              Buyers can never self-confirm orders. Only a real bank credit alert match or your confirmation in Receive Money marks a payment confirmed.
+          </li>
+
+          <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
+            <p className="font-semibold text-slate-900">2. Paste Zero-Key Checkout Code</p>
+            <p className="leading-relaxed">
+              Copy the snippet for your store, website, or mobile app above. Frontend buttons, cart modals, and mobile links use public session endpoints with zero embedded API keys.
             </p>
-          </div>
-        </div>
+          </li>
+
+          <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
+            <p className="font-semibold text-slate-900">3. Connect Bank Alert Auto-Verify</p>
+            <p className="leading-relaxed">
+              Forward incoming bank credit SMS or email alerts to{' '}
+              <code className="font-mono text-slate-900">/api/v1/bank-alerts/ingest</code>. Matching UTR, Order ID, or exact amount auto-completes buyer checkouts instantly via SSE and triggers{' '}
+              <code className="font-mono text-slate-900">onSuccess</code> /{' '}
+              <code className="font-mono text-slate-900">returnUrl</code>.
+            </p>
+          </li>
+
+          <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
+            <p className="font-semibold text-slate-900 flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+              4. Isolate All Secrets on Server
+            </p>
+            <p className="leading-relaxed">
+              Set <code className="font-mono text-slate-900">GATEWAY_API_KEY</code>,{' '}
+              <code className="font-mono text-slate-900">GATEWAY_WEBHOOK_SECRET</code>, and{' '}
+              <code className="font-mono text-slate-900">BANK_BRIDGE_SECRET</code> only in your server&apos;s Environment Secrets panel. Never place keys in HTML, React, mobile builds, URLs, or Git commits.
+            </p>
+          </li>
+        </ol>
       </div>
     </section>
   );

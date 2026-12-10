@@ -261,6 +261,7 @@ async function startServer() {
       payoutBankName: profile.payoutBankName,
       payoutAccountNumber: profile.payoutAccountNumber,
       payoutIfscOrSwift: profile.payoutIfscOrSwift,
+      upiVerificationMode: profile.upiVerificationMode,
       updatedAt: profile.updatedAt,
     });
   });
@@ -297,6 +298,11 @@ async function startServer() {
       payoutIfscOrSwift:
         typeof body.payoutIfscOrSwift === 'string' ? body.payoutIfscOrSwift : undefined,
       webhookUrl: typeof body.webhookUrl === 'string' ? webhookUrl : undefined,
+      upiVerificationMode:
+        body.upiVerificationMode === 'AUTO_CAPTURE' ||
+        body.upiVerificationMode === 'MANUAL_REVIEW'
+          ? body.upiVerificationMode
+          : undefined,
     });
     res.json({ ok: true, profile: updated });
   });
@@ -459,6 +465,7 @@ async function startServer() {
       customerEmail: typeof body.customerEmail === 'string' ? body.customerEmail : '',
       returnUrl: typeof body.returnUrl === 'string' ? body.returnUrl : '',
       webhookUrl,
+      autoCaptureOnUtr: merchantProfileStore.getProfile().upiVerificationMode === 'AUTO_CAPTURE',
       ttlMinutes: Number(body.ttlMinutes) || 30,
     });
 
@@ -489,6 +496,74 @@ async function startServer() {
     }
     const payload = await buildPublicSessionPayload(session, getRequestOrigin(req));
     res.json(payload);
+  });
+
+  // Real-time Server-Sent Events (SSE) stream so checkout pages & apps auto-complete immediately on verification
+  app.get('/api/v1/sessions/:sessionId/events', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const sessionId = String(req.params.sessionId || '');
+    const initial = verificationStore.getSession(sessionId);
+    if (!initial) {
+      res.status(404).json({ error: 'Payment session not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const origin = getRequestOrigin(req);
+    let closed = false;
+
+    const sendSnapshot = async (session: ServerCheckoutSession) => {
+      if (closed) return;
+      try {
+        const payload = await buildPublicSessionPayload(session, origin);
+        res.write(`event: session\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // Ignore write errors on closing socket
+      }
+    };
+
+    await sendSnapshot(initial);
+
+    if (
+      initial.status === 'CONFIRMED' ||
+      initial.status === 'REJECTED' ||
+      initial.status === 'EXPIRED'
+    ) {
+      res.end();
+      return;
+    }
+
+    const unsubscribe = verificationStore.subscribeSession(sessionId, (updated) => {
+      void sendSnapshot(updated).then(() => {
+        if (
+          !closed &&
+          (updated.status === 'CONFIRMED' ||
+            updated.status === 'REJECTED' ||
+            updated.status === 'EXPIRED')
+        ) {
+          closed = true;
+          clearInterval(heartbeat);
+          unsubscribe();
+          res.end();
+        }
+      });
+    });
+
+    const heartbeat = setInterval(() => {
+      if (closed) return;
+      res.write(': ping\n\n');
+    }, 15_000);
+
+    req.on('close', () => {
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
   });
 
   // Public customer endpoint: submit 12-digit UTR / Bank Ref (with anti-replay & instant bank-alert auto-match)
@@ -529,10 +604,16 @@ async function startServer() {
 
     const body = req.body ?? {};
     const result = verificationStore.ingestBankAlert({
-      rawText: typeof body.rawText === 'string' ? body.rawText : typeof body.message === 'string' ? body.message : undefined,
+      rawText:
+        typeof body.rawText === 'string'
+          ? body.rawText
+          : typeof body.message === 'string'
+            ? body.message
+            : undefined,
       amount: body.amount !== undefined ? Number(body.amount) : undefined,
       currency: body.currency === 'USD' || body.currency === 'EUR' ? body.currency : 'INR',
       utr: typeof body.utr === 'string' ? body.utr : undefined,
+      orderId: typeof body.orderId === 'string' ? body.orderId : undefined,
       senderHint: typeof body.sender === 'string' ? body.sender : undefined,
     });
 

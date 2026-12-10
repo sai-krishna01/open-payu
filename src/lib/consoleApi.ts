@@ -28,7 +28,13 @@ export interface LiveServerSessionSummary {
   status: 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED' | 'EXPIRED';
   submittedUtr: string;
   submittedRail: 'UPI' | 'BANK_TRANSFER' | 'CARD' | '';
-  verifiedBy: 'NONE' | 'BANK_ALERT_MATCH' | 'MERCHANT_MANUAL';
+  verifiedBy:
+    | 'NONE'
+    | 'BANK_ALERT_MATCH'
+    | 'BANK_ALERT_ORDER_MATCH'
+    | 'BANK_ALERT_AMOUNT_MATCH'
+    | 'MERCHANT_MANUAL'
+    | 'SANDBOX_AUTO_CAPTURE';
   verifiedAt: string;
   webhookDeliveryStatus?: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
   webhookHttpCode?: number;

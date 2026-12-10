@@ -130,3 +130,118 @@ test('PaymentVerificationStore supports manual confirm/reject and locks confirme
   assert.equal(badReject.ok, false);
   assert.equal(badReject.statusCode, 409);
 });
+
+test('parseBankCreditNotification parses GPay/PhonePe/Paytm alerts with orderId hints and skips account numbers', () => {
+  const gpay = parseBankCreditNotification(
+    'You received ₹899.00 in a/c 50200048291041 from buyer@okaxis via UPI Transaction ID 434288776655 for ORD_SHOP_88'
+  );
+  assert.ok(gpay);
+  assert.equal(gpay.amount, 899);
+  assert.equal(gpay.currency, 'INR');
+  assert.equal(gpay.utr, '434288776655');
+  assert.equal(gpay.orderIdHint, 'ORD_SHOP_88');
+});
+
+test('PaymentVerificationStore auto-completes OPEN session by Order ID + exact amount without buyer typing UTR', () => {
+  const store = new PaymentVerificationStore(null);
+  const session = store.createSession({
+    orderId: 'ORD_NO_UTR_1',
+    amount: 499,
+    currency: 'INR',
+    description: 'Shop Order',
+    merchantName: 'OpenStore',
+    merchantVpa: 'openstore@okhdfcbank',
+  });
+
+  const events: string[] = [];
+  const unsub = store.subscribeSession(session.id, (updated) => {
+    events.push(`${updated.status}:${updated.verifiedBy}`);
+  });
+
+  const alertRes = store.ingestBankAlert({
+    rawText: 'Rs. 499.00 credited to a/c XX2041 via UPI Ref No 434211112222 for ORD_NO_UTR_1',
+  });
+  unsub();
+
+  assert.equal(alertRes.ok, true);
+  assert.equal(alertRes.confirmedSession?.id, session.id);
+  assert.equal(alertRes.confirmedSession?.status, 'CONFIRMED');
+  assert.equal(alertRes.confirmedSession?.verifiedBy, 'BANK_ALERT_ORDER_MATCH');
+  assert.equal(alertRes.confirmedSession?.submittedUtr, '434211112222');
+  assert.deepEqual(events, ['CONFIRMED:BANK_ALERT_ORDER_MATCH']);
+});
+
+test('PaymentVerificationStore auto-completes single unambiguous OPEN session by exact amount and refuses ambiguous collisions', () => {
+  const store = new PaymentVerificationStore(null);
+  const sSingle = store.createSession({
+    orderId: 'ORD_UNIQUE_AMT',
+    amount: 1234,
+    currency: 'INR',
+    description: 'Unique Amount Order',
+    merchantName: 'OpenStore',
+    merchantVpa: 'openstore@okhdfcbank',
+  });
+
+  const singleMatch = store.ingestBankAlert({
+    rawText: 'Rs. 1,234.00 credited to a/c XX2041 via UPI Ref No 434233334444',
+  });
+  assert.equal(singleMatch.ok, true);
+  assert.equal(singleMatch.confirmedSession?.id, sSingle.id);
+  assert.equal(singleMatch.confirmedSession?.verifiedBy, 'BANK_ALERT_AMOUNT_MATCH');
+
+  // Now create TWO open sessions with the exact same amount (500) -> must NOT guess
+  const sDupA = store.createSession({
+    orderId: 'ORD_DUP_A',
+    amount: 500,
+    currency: 'INR',
+    description: 'Duplicate A',
+    merchantName: 'OpenStore',
+    merchantVpa: 'openstore@okhdfcbank',
+  });
+  const sDupB = store.createSession({
+    orderId: 'ORD_DUP_B',
+    amount: 500,
+    currency: 'INR',
+    description: 'Duplicate B',
+    merchantName: 'OpenStore',
+    merchantVpa: 'openstore@okhdfcbank',
+  });
+
+  const ambiguous = store.ingestBankAlert({
+    rawText: 'Rs. 500.00 credited to a/c XX2041 via UPI Ref No 434255556666',
+  });
+  assert.equal(ambiguous.ok, true);
+  assert.equal(ambiguous.confirmedSession, null);
+  assert.equal(store.getSession(sDupA.id)?.status, 'OPEN');
+  assert.equal(store.getSession(sDupB.id)?.status, 'OPEN');
+
+  // Once buyer on sDupB submits UTR 434255556666, re-ingesting or submitting UTR immediately confirms sDupB!
+  const subB = store.submitCustomerUtr(sDupB.id, { utr: '434255556666', rail: 'UPI' });
+  assert.equal(subB.ok, true);
+  assert.equal(subB.autoConfirmed, true);
+  assert.equal(store.getSession(sDupB.id)?.status, 'CONFIRMED');
+  assert.equal(store.getSession(sDupA.id)?.status, 'OPEN');
+});
+
+test('PaymentVerificationStore respects server-side autoCaptureOnUtr sandbox toggle', () => {
+  const store = new PaymentVerificationStore(null);
+  const sandboxSession = store.createSession({
+    orderId: 'ORD_SANDBOX_1',
+    amount: 299,
+    currency: 'INR',
+    description: 'Sandbox Order',
+    merchantName: 'OpenStore',
+    merchantVpa: 'openstore@okhdfcbank',
+    autoCaptureOnUtr: true,
+  });
+
+  const res = store.submitCustomerUtr(sandboxSession.id, {
+    utr: '434277778888',
+    rail: 'UPI',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.autoConfirmed, true);
+  assert.equal(res.session?.status, 'CONFIRMED');
+  assert.equal(res.session?.verifiedBy, 'SANDBOX_AUTO_CAPTURE');
+});
+

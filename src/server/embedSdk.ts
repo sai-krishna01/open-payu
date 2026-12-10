@@ -1,7 +1,8 @@
 /**
  * Generates the drop-in open-source browser SDK served at GET /sdk/aegispay.js.
- * Works on ANY website, static HTML page, React/Next.js/Vue app, WordPress site,
- * or mobile WebView with ZERO API keys and ZERO backend code required.
+ * Works on ANY shopping website, static HTML page, React/Next.js/Vue/Angular app,
+ * WordPress/Shopify/WooCommerce store, or mobile WebView with ZERO API keys
+ * and ZERO backend code required.
  *
  * Uses only safe DOM primitives (createElement/textContent) and enforces strict
  * postMessage origin verification against the serving gateway origin.
@@ -9,7 +10,7 @@
 export function buildEmbedSdkScript(gatewayOrigin: string): string {
   const safeOriginJson = JSON.stringify(gatewayOrigin.replace(/\/+$/, ''));
 
-  return `/* AegisPay Open-Source Zero-Key Checkout SDK v2.0 (MIT License) */
+  return `/* AegisPay Open-Source Zero-Key Checkout SDK v2.1 (MIT License) */
 (function (global) {
   'use strict';
 
@@ -45,20 +46,59 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
   }
 
   /**
+   * Computes shopping cart totals and concise order summary when opts.items is provided.
+   */
+  function normalizeCartOptions(opts) {
+    var amount = Number(opts.amount);
+    var description = opts.description || '';
+
+    if (Array.isArray(opts.items) && opts.items.length > 0) {
+      var computedTotal = 0;
+      var names = [];
+      for (var i = 0; i < opts.items.length; i++) {
+        var item = opts.items[i] || {};
+        var unitPrice = Number(item.price || item.amount || 0);
+        var qty = Math.max(1, Number(item.quantity || item.qty || 1));
+        if (isFinite(unitPrice) && unitPrice > 0) {
+          computedTotal += unitPrice * qty;
+        }
+        if (item.name) {
+          names.push(qty > 1 ? String(item.name) + ' x' + qty : String(item.name));
+        }
+      }
+      if (!isFinite(amount) || amount < 1) {
+        amount = Math.round(computedTotal * 100) / 100;
+      }
+      if (!description && names.length > 0) {
+        description =
+          names.length === 1
+            ? names[0]
+            : names[0] + ' + ' + (names.length - 1) + ' more item(s)';
+      }
+    }
+
+    return {
+      amount: amount,
+      description: description || 'Online Payment'
+    };
+  }
+
+  /**
    * Zero-API-key session creation: calls POST /api/v1/public/checkout directly
-   * from any browser or mobile WebView without requiring API keys or a backend.
+   * from any browser, shopping site, or mobile WebView without requiring API keys or a backend.
    */
   function createPublicSession(options) {
     var opts = options || {};
-    var amount = Number(opts.amount);
+    var normalized = normalizeCartOptions(opts);
+    var amount = normalized.amount;
     if (!isFinite(amount) || amount < 1) {
-      return Promise.reject(new Error('AegisPay.pay requires a valid positive amount.'));
+      return Promise.reject(new Error('AegisPay.pay requires a valid positive amount or items array.'));
     }
 
     var payload = {
       amount: amount,
       currency: opts.currency || 'INR',
-      description: opts.description || 'Online Payment',
+      description: normalized.description,
       orderId: opts.orderId || '',
       upiId: opts.upiId || opts.merchantVpa || '',
       merchantName: opts.merchantName || '',
@@ -84,6 +124,70 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
         return data;
       });
     });
+  }
+
+  /**
+   * Watches a payment session in real time via SSE with automatic polling fallback.
+   * Ideal for custom headless shopping carts, SPAs, and mobile WebViews.
+   */
+  function watchSession(sessionId, callbacks) {
+    if (!isValidSessionId(sessionId)) {
+      throw new Error('AegisPay.watchSession requires a valid sessionId (cs_...).');
+    }
+    var cb = callbacks || {};
+    var stopped = false;
+    var lastStatus = '';
+    var source = null;
+    var timer = null;
+
+    function stop() {
+      stopped = true;
+      if (source) {
+        try { source.close(); } catch (_) {}
+        source = null;
+      }
+      if (timer) {
+        global.clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function handleUpdate(data) {
+      if (stopped || !data || !data.status) return;
+      if (data.status !== lastStatus) {
+        lastStatus = data.status;
+        if (typeof cb.onStatus === 'function') cb.onStatus(data);
+        if (data.status === 'CONFIRMED') {
+          stop();
+          if (typeof cb.onSuccess === 'function') cb.onSuccess(data);
+        } else if (data.status === 'REJECTED' || data.status === 'EXPIRED') {
+          stop();
+          if (typeof cb.onRejected === 'function') cb.onRejected(data);
+        }
+      }
+    }
+
+    if (typeof global.EventSource === 'function') {
+      try {
+        source = new global.EventSource(
+          GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/events'
+        );
+        source.addEventListener('session', function (event) {
+          try {
+            handleUpdate(JSON.parse(event.data));
+          } catch (_) {}
+        });
+      } catch (_) {
+        source = null;
+      }
+    }
+
+    timer = global.setInterval(function () {
+      if (stopped) return;
+      getSessionStatus(sessionId).then(handleUpdate).catch(function () {});
+    }, 2500);
+
+    return { stop: stop };
   }
 
   function openCheckout(options) {
@@ -178,6 +282,12 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
 
       if (msg.type === 'aegispay:confirmed') {
         if (typeof opts.onSuccess === 'function') opts.onSuccess(msg.receipt || msg);
+        if (opts.autoClose) {
+          var delay = typeof opts.autoCloseDelayMs === 'number' ? opts.autoCloseDelayMs : 1600;
+          global.setTimeout(function () {
+            closeModal();
+          }, Math.max(300, delay));
+        }
       } else if (msg.type === 'aegispay:rejected') {
         if (typeof opts.onRejected === 'function') opts.onRejected(msg.receipt || msg);
       } else if (msg.type === 'aegispay:closed') {
@@ -191,8 +301,9 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
   }
 
   /**
-   * 1-line zero-API-key checkout launcher:
+   * 1-line zero-API-key checkout launcher (supports single items & shopping carts):
    * AegisPay.pay({ amount: 499, description: 'Pro Plan', onSuccess: (receipt) => {} })
+   * AegisPay.pay({ items: [{ name: 'Sneakers', price: 1499, quantity: 1 }], onSuccess: (receipt) => {} })
    */
   function pay(options) {
     var opts = options || {};
@@ -202,6 +313,8 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     return createPublicSession(opts).then(function (session) {
       var handle = openCheckout({
         sessionId: session.id,
+        autoClose: Boolean(opts.autoClose),
+        autoCloseDelayMs: opts.autoCloseDelayMs,
         onSuccess: opts.onSuccess,
         onRejected: opts.onRejected,
         onClose: opts.onClose
@@ -222,11 +335,12 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     if (!isValidSessionId(sessionId)) {
       return Promise.reject(new Error('Invalid sessionId'));
     }
-    return fetch(GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId))
-      .then(function (res) {
-        if (!res.ok) throw new Error('Unable to fetch session status');
-        return res.json();
-      });
+    return fetch(GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId), {
+      cache: 'no-store'
+    }).then(function (res) {
+      if (!res.ok) throw new Error('Unable to fetch session status');
+      return res.json();
+    });
   }
 
   function renderPayButton(target, options) {
@@ -256,6 +370,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
           .then(function (sid) {
             openCheckout({
               sessionId: sid,
+              autoClose: Boolean(opts.autoClose),
               onSuccess: opts.onSuccess,
               onRejected: opts.onRejected,
               onClose: opts.onClose
@@ -266,7 +381,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
           });
       } else if (opts.sessionId) {
         openCheckout(opts);
-      } else if (opts.amount) {
+      } else if (opts.amount || (Array.isArray(opts.items) && opts.items.length > 0)) {
         btn.disabled = true;
         pay(opts)
           .catch(function () {
@@ -310,7 +425,10 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
         upiId: trigger.getAttribute('data-aegispay-upi') || '',
         merchantName: trigger.getAttribute('data-aegispay-merchant') || '',
         accentColor: trigger.getAttribute('data-aegispay-color') || '',
+        customerName: trigger.getAttribute('data-aegispay-customer-name') || '',
+        customerEmail: trigger.getAttribute('data-aegispay-customer-email') || '',
         returnUrl: trigger.getAttribute('data-aegispay-return-url') || '',
+        autoClose: trigger.getAttribute('data-aegispay-auto-close') === '1',
         onSuccess: function (receipt) {
           trigger.dispatchEvent(new CustomEvent('aegispay:success', { bubbles: true, detail: receipt }));
         },
@@ -333,13 +451,14 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
   bindDeclarativeButtons();
 
   global.AegisPay = {
-    version: '2.0.0',
+    version: '2.1.0',
     origin: GATEWAY_ORIGIN,
     pay: pay,
     createPublicSession: createPublicSession,
     openCheckout: openCheckout,
     closeCheckout: closeModal,
     getSessionStatus: getSessionStatus,
+    watchSession: watchSession,
     renderPayButton: renderPayButton
   };
 })(window);

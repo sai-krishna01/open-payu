@@ -14,6 +14,7 @@ export interface PublicMerchantProfile {
   payoutAccountNumber: string;
   payoutIfscOrSwift: string;
   webhookUrl: string;
+  upiVerificationMode: 'MANUAL_REVIEW' | 'AUTO_CAPTURE';
   updatedAt: string;
 }
 
@@ -28,6 +29,7 @@ export const DEFAULT_PUBLIC_MERCHANT_PROFILE: PublicMerchantProfile = {
   payoutAccountNumber: '50200048291041',
   payoutIfscOrSwift: 'HDFC0000240',
   webhookUrl: '',
+  upiVerificationMode: 'MANUAL_REVIEW',
   updatedAt: new Date(0).toISOString(),
 };
 
@@ -54,6 +56,7 @@ export interface SanitizedPublicCheckoutInput {
   customerEmail: string;
   returnUrl: string;
   webhookUrl: string;
+  autoCaptureOnUtr: boolean;
   ttlMinutes: number;
 }
 
@@ -173,8 +176,11 @@ export function sanitizePublicCheckoutInput(
       customerName,
       customerEmail,
       returnUrl: rawReturnUrl,
-      // Security: Never accept caller-supplied webhook URLs on public zero-key checkout creation
+      // Security: Never accept caller-supplied webhook URLs or auto-capture flags on public zero-key checkout creation
       webhookUrl: usingCustomMerchant ? '' : defaultProfile.webhookUrl,
+      autoCaptureOnUtr: usingCustomMerchant
+        ? false
+        : defaultProfile.upiVerificationMode === 'AUTO_CAPTURE',
       ttlMinutes,
     },
   };
@@ -299,6 +305,11 @@ export class MerchantProfileStore {
         typeof patch.webhookUrl === 'string'
           ? patch.webhookUrl.trim().slice(0, 240)
           : this.profile.webhookUrl,
+      upiVerificationMode:
+        patch.upiVerificationMode === 'AUTO_CAPTURE' ||
+        patch.upiVerificationMode === 'MANUAL_REVIEW'
+          ? patch.upiVerificationMode
+          : this.profile.upiVerificationMode,
       updatedAt: new Date().toISOString(),
     };
     this.profile = next;
@@ -406,8 +417,22 @@ export function buildDemoStoreHtml(profile: PublicMerchantProfile): string {
       }
       .btn:hover { opacity: 0.92; }
       .btn-dark { background: #0f172a; }
+      .cart-bar {
+        margin-top: 24px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 14px;
+        padding: 18px 20px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .cart-summary { font-size: 13px; color: #334155; }
+      .cart-summary strong { color: #0f172a; font-size: 15px; }
       .receipt-box {
-        margin-top: 28px;
+        margin-top: 20px;
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-radius: 12px;
@@ -415,6 +440,7 @@ export function buildDemoStoreHtml(profile: PublicMerchantProfile): string {
         font-size: 13px;
         color: #334155;
       }
+      .btn-inline { width: auto; padding: 10px 18px; }
       code {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         background: #f1f5f9;
@@ -426,65 +452,85 @@ export function buildDemoStoreHtml(profile: PublicMerchantProfile): string {
   </head>
   <body>
     <header>
-      <div class="brand">${brand} · Live Zero-Key Storefront</div>
+      <div class="brand">${brand} · Live Zero-Key Shopping Demo</div>
       <a class="back-link" href="/">Back to Merchant Console</a>
     </header>
     <main>
       <div class="hero">
-        <h1>Plain HTML Website — Zero API Keys Required</h1>
+        <h1>Shopping Storefront — Zero API Keys Required</h1>
         <p>
-          This standalone page loads only <code>&lt;script src="/sdk/aegispay.js"&gt;</code>.
-          No API keys, no secret tokens, and no custom backend code are used. Payments settle directly to <code>${vpa}</code>.
+          This standalone HTML shopping site loads only <code>&lt;script src="/sdk/aegispay.js"&gt;</code>.
+          Zero API keys, zero secret tokens, and zero backend code are exposed in the browser. Payments settle directly to <code>${vpa}</code> and auto-complete as soon as verification finishes.
         </p>
       </div>
 
       <div class="grid">
         <section class="card">
           <div>
-            <h2>Starter Kit (HTML Attribute Button)</h2>
-            <p>Zero JavaScript written — just add <code>data-aegispay-amount="299"</code> to any button.</p>
+            <h2>Minimalist Desk Lamp (HTML Button)</h2>
+            <p>Zero JS buy button — uses <code>data-aegispay-amount="299"</code> directly in HTML.</p>
           </div>
           <div class="price">₹299.00</div>
-          <button
-            type="button"
-            class="btn"
-            data-aegispay-amount="299"
-            data-aegispay-currency="INR"
-            data-aegispay-description="Starter Kit (HTML Button)"
-          >
-            Pay ₹299 with HTML Button
-          </button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button
+              type="button"
+              class="btn"
+              style="flex:1;"
+              data-aegispay-amount="299"
+              data-aegispay-currency="INR"
+              data-aegispay-description="Minimalist Desk Lamp"
+            >
+              Buy Now ₹299
+            </button>
+            <button type="button" class="btn btn-dark" style="width:auto;" onclick="addToCart('Minimalist Desk Lamp', 299)">
+              + Cart
+            </button>
+          </div>
         </section>
 
         <section class="card">
           <div>
-            <h2>Pro Plan (1-Line JavaScript SDK)</h2>
-            <p>Calls <code>AegisPay.pay({ amount: 1499, description: 'Pro Plan' })</code> directly from the browser.</p>
+            <h2>Mechanical Keyboard (1-Line JS SDK)</h2>
+            <p>Calls <code>AegisPay.pay({ amount: 1499, description })</code> with live <code>onSuccess</code> receipt callback.</p>
           </div>
           <div class="price">₹1,499.00</div>
-          <button type="button" id="js-pay-btn" class="btn btn-dark">
-            Pay ₹1,499 with AegisPay.pay()
-          </button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="js-pay-btn" class="btn btn-dark" style="flex:1;">
+              Buy Now ₹1,499
+            </button>
+            <button type="button" class="btn" style="width:auto;" onclick="addToCart('Mechanical Keyboard', 1499)">
+              + Cart
+            </button>
+          </div>
         </section>
 
         <section class="card">
           <div>
-            <h2>Direct Payment Link (No JS / Mobile App)</h2>
-            <p>Works in plain links, WhatsApp, email invoices, Android Custom Tabs, and iOS/Flutter WebViews.</p>
+            <h2>USB-C Hub Pro (Direct Link / Mobile)</h2>
+            <p>Works in plain links, WhatsApp invoices, Android Custom Tabs, and iOS/Flutter WebViews.</p>
           </div>
           <div class="price">₹799.00</div>
           <a
             class="btn"
             style="text-decoration:none;"
-            href="/?checkout=1&amount=799&currency=INR&desc=Direct+Link+Order"
+            href="/?checkout=1&amount=799&currency=INR&desc=USB-C+Hub+Pro"
           >
             Open Direct Checkout Link
           </a>
         </section>
       </div>
 
+      <section class="cart-bar" aria-label="Shopping cart checkout">
+        <div class="cart-summary" id="cart-summary">
+          <strong>Shopping Cart:</strong> 0 items · ₹0.00 (Add products above to test multi-item cart checkout)
+        </div>
+        <button type="button" id="cart-checkout-btn" class="btn btn-inline" disabled>
+          Checkout Cart with AegisPay
+        </button>
+      </section>
+
       <div id="receipt-status" class="receipt-box">
-        <strong>Checkout Event Log:</strong> Click any button above to open a real server-verified checkout session with zero API keys.
+        <strong>Checkout Event Log:</strong> Click any Buy Now button or add items to cart to open a real server-verified checkout session with zero API keys.
       </div>
     </main>
 
@@ -492,11 +538,49 @@ export function buildDemoStoreHtml(profile: PublicMerchantProfile): string {
     <script src="/sdk/aegispay.js"></script>
     <script>
       var statusEl = document.getElementById('receipt-status');
+      var cartSummaryEl = document.getElementById('cart-summary');
+      var cartBtn = document.getElementById('cart-checkout-btn');
+      var cartItems = [];
+
+      function renderCart() {
+        var total = cartItems.reduce(function (sum, item) { return sum + item.price; }, 0);
+        if (cartItems.length === 0) {
+          cartSummaryEl.textContent = 'Shopping Cart: 0 items · ₹0.00 (Add products above to test multi-item cart checkout)';
+          cartBtn.disabled = true;
+          return;
+        }
+        cartSummaryEl.textContent =
+          'Shopping Cart: ' + cartItems.length + ' item(s) · ₹' + total.toFixed(2);
+        cartBtn.disabled = false;
+      }
+
+      window.addToCart = function (name, price) {
+        cartItems.push({ name: name, price: price, quantity: 1 });
+        renderCart();
+      };
+
+      cartBtn.addEventListener('click', function () {
+        if (cartItems.length === 0) return;
+        AegisPay.pay({
+          items: cartItems,
+          currency: 'INR',
+          onSuccess: function (receipt) {
+            cartItems = [];
+            renderCart();
+            statusEl.textContent =
+              'Cart Order Confirmed! Order ' +
+              (receipt.orderId || '') +
+              ' · Bank UTR: ' +
+              (receipt.utr || 'Verified');
+          }
+        });
+      });
+
       document.getElementById('js-pay-btn').addEventListener('click', function () {
         AegisPay.pay({
           amount: 1499,
           currency: 'INR',
-          description: 'Pro Plan Annual Access',
+          description: 'Mechanical Keyboard',
           onSuccess: function (receipt) {
             statusEl.textContent =
               'Verified Payment Confirmed! Order ' +
