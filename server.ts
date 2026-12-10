@@ -25,39 +25,49 @@ import {
   PaymentVerificationStore,
   type ServerCheckoutSession,
 } from './src/server/paymentVerificationEngine';
+import { ConsoleStateStore } from './src/server/consoleStateStore';
 import {
   buildDemoStoreHtml,
   MerchantProfileStore,
   sanitizePublicCheckoutInput,
   SlidingWindowRateLimiter,
 } from './src/server/publicCheckout';
+import { RuntimeVault } from './src/server/runtimeVault';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Server-only secrets from environment (with ephemeral in-memory fallbacks for local self-hosting)
+// Fixed server-confined persistence paths for zero-key self-hosted deployments
+const DATA_DIR = path.resolve(__dirname, 'data');
+const SESSIONS_DB_PATH = path.resolve(DATA_DIR, 'gateway-sessions.json');
+const MERCHANT_PROFILE_PATH = path.resolve(DATA_DIR, 'merchant-profile.json');
+const CONSOLE_STATE_PATH = path.resolve(DATA_DIR, 'gateway-state.json');
+const RUNTIME_VAULT_PATH = path.resolve(DATA_DIR, 'runtime-vault.json');
+if (
+  !SESSIONS_DB_PATH.startsWith(DATA_DIR + path.sep) ||
+  !MERCHANT_PROFILE_PATH.startsWith(DATA_DIR + path.sep) ||
+  !CONSOLE_STATE_PATH.startsWith(DATA_DIR + path.sep) ||
+  !RUNTIME_VAULT_PATH.startsWith(DATA_DIR + path.sep)
+) {
+  throw new Error('Invalid persistence path configuration.');
+}
+
+// Auto-managed persistent server signing key & personal bank-SMS hook (zero env vars required)
+const runtimeVault = new RuntimeVault(RUNTIME_VAULT_PATH);
 const ENV_WEBHOOK_SECRET_RAW = (process.env.GATEWAY_WEBHOOK_SECRET || '').trim();
 const WEBHOOK_SIGNING_SECRET =
   ENV_WEBHOOK_SECRET_RAW.length >= 16
     ? ENV_WEBHOOK_SECRET_RAW
-    : crypto.randomBytes(32).toString('hex');
+    : runtimeVault.getSigningSecret();
 
 const ENV_API_KEY = (process.env.GATEWAY_API_KEY || '').trim();
 const ENV_BRIDGE_SECRET = (process.env.BANK_BRIDGE_SECRET || '').trim();
 
-// Fixed server-confined persistence paths for open-source self-hosted deployments
-const DATA_DIR = path.resolve(__dirname, 'data');
-const SESSIONS_DB_PATH = path.resolve(DATA_DIR, 'gateway-sessions.json');
-const MERCHANT_PROFILE_PATH = path.resolve(DATA_DIR, 'merchant-profile.json');
-if (
-  !SESSIONS_DB_PATH.startsWith(DATA_DIR + path.sep) ||
-  !MERCHANT_PROFILE_PATH.startsWith(DATA_DIR + path.sep)
-) {
-  throw new Error('Invalid persistence path configuration.');
-}
 const verificationStore = new PaymentVerificationStore(SESSIONS_DB_PATH);
 const merchantProfileStore = new MerchantProfileStore(MERCHANT_PROFILE_PATH);
+const consoleStateStore = new ConsoleStateStore(CONSOLE_STATE_PATH);
 const publicCheckoutLimiter = new SlidingWindowRateLimiter(30, 60_000);
+const bankHookLimiter = new SlidingWindowRateLimiter(60, 60_000);
 
 
 
@@ -345,41 +355,119 @@ async function startServer() {
       buildConsoleBootstrapPayload({
         hasApiKey: Boolean(ENV_API_KEY),
         hasBridgeSecret: Boolean(ENV_BRIDGE_SECRET),
-        hasWebhookSigningKey: ENV_WEBHOOK_SECRET_RAW.length >= 16,
+        hasWebhookSigningKey: true,
         gatewayOrigin: getRequestOrigin(req),
       })
     );
   });
 
-  // Optional lazy Cloud Sync config (merchant-only, same-origin; reads exclusively from server env vars)
+  // Self-hosted persistent console state (replaces Firebase; works with zero external keys)
+  app.get('/api/gateway/state', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    res.json(consoleStateStore.getState());
+  });
+
+  app.put('/api/gateway/state/config', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+    if (webhookUrl) {
+      const check = validateWebhookUrlSafe(webhookUrl);
+      if (!check.valid) {
+        res.status(400).json({ error: check.reason || 'Webhook URL blocked by security policy.' });
+        return;
+      }
+    }
+    const saved = consoleStateStore.saveConfig(body);
+    merchantProfileStore.updateProfile({
+      merchantName: saved.brandName,
+      merchantSupportEmail: saved.supportEmail,
+      accentColor: saved.accentColor,
+      currency: saved.currency,
+      merchantVpa: saved.upiVpa,
+      payoutAccountName: saved.payoutAccountName,
+      payoutBankName: saved.payoutBankName,
+      payoutAccountNumber: saved.payoutAccountNumber,
+      payoutIfscOrSwift: saved.payoutIfscOrSwift,
+      webhookUrl: saved.webhookUrl,
+      upiVerificationMode: saved.upiVerificationMode,
+    });
+    res.json({ ok: true, config: saved });
+  });
+
+  app.post('/api/gateway/state/transactions', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const body = req.body;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Transaction payload required.' });
+      return;
+    }
+    const saved = consoleStateStore.upsertTransaction(body);
+    res.json({ ok: true, transaction: saved });
+  });
+
+  app.put('/api/gateway/state/banned-devices', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const devices = Array.isArray(req.body?.devices) ? req.body.devices : [];
+    const saved = consoleStateStore.setBannedDevices(devices);
+    res.json({ ok: true, devices: saved });
+  });
+
+  app.post('/api/gateway/state/webhooks', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const body = req.body;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Webhook delivery payload required.' });
+      return;
+    }
+    const saved = consoleStateStore.addWebhook(body);
+    res.json({ ok: true, webhook: saved });
+  });
+
+  // Personal zero-key Bank SMS/Email forwarder hook URL (works without BANK_BRIDGE_SECRET env var)
+  app.get('/api/gateway/bank-hook', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const origin = getRequestOrigin(req);
+    const hookPath = runtimeVault.getBankHookPath();
+    res.json({ hookPath, hookUrl: `${origin}${hookPath}` });
+  });
+
+  app.post('/api/gateway/bank-hook/rotate', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    runtimeVault.rotateBankHookId();
+    const origin = getRequestOrigin(req);
+    const hookPath = runtimeVault.getBankHookPath();
+    res.json({ ok: true, hookPath, hookUrl: `${origin}${hookPath}` });
+  });
+
+  // Self-hosted persistence active; external Firebase Cloud Sync is not required
   app.get('/api/gateway/cloud-sync-config', (req, res) => {
     if (!isAuthorizedMerchantRequest(req)) {
       res.status(401).json({ enabled: false, error: 'Unauthorized.' });
       return;
     }
-
-    const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
-    const envAppId = (process.env.FIREBASE_APP_ID || '').trim();
-    const envApiKey = (process.env.FIREBASE_API_KEY || '').trim();
-    const envAuthDomain = (process.env.FIREBASE_AUTH_DOMAIN || '').trim();
-    const envDatabaseId = (process.env.FIREBASE_DATABASE_ID || '').trim();
-    if (!envProjectId || !envAppId || !envApiKey || !envAuthDomain || !envDatabaseId) {
-      res.json({ enabled: false });
-      return;
-    }
-
-    res.json({
-      enabled: true,
-      config: {
-        projectId: envProjectId,
-        appId: envAppId,
-        apiKey: envApiKey,
-        authDomain: envAuthDomain,
-        firestoreDatabaseId: envDatabaseId,
-        storageBucket: (process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
-        messagingSenderId: (process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-      },
-    });
+    res.json({ enabled: false, mode: 'self-hosted' });
   });
 
   // Health check
@@ -389,6 +477,7 @@ async function startServer() {
       license: 'MIT',
       openSource: true,
       zeroKeyCheckout: true,
+      storage: 'self-hosted',
       timestamp: new Date().toISOString(),
     });
   });
@@ -452,11 +541,11 @@ async function startServer() {
     res.status(201).json(publicPayload);
   });
 
-  // Create a tamper-proof server payment session (called by any website/app backend or merchant console)
+  // Create a tamper-proof server payment session (same-origin console or authenticated caller)
   app.post('/api/v1/sessions', async (req, res) => {
     if (!isAuthorizedMerchantRequest(req)) {
       res.status(401).json({
-        error: 'Unauthorized. Provide Authorization: Bearer <GATEWAY_API_KEY> from your backend.',
+        error: 'Unauthorized. For zero-key external integrations, call POST /api/v1/public/checkout.',
       });
       return;
     }
@@ -740,15 +829,7 @@ async function startServer() {
     res.json({ ...payload, autoConfirmed: Boolean(result.autoConfirmed) });
   });
 
-  // Real Bank SMS / Email Alert Ingestion Bridge (Android Tasker / MacroDroid / SMS Forwarder / Email Webhook)
-  app.post('/api/v1/bank-alerts/ingest', async (req, res) => {
-    if (!isAuthorizedMerchantRequest(req, true)) {
-      res.status(401).json({
-        error: 'Unauthorized. Provide X-AegisPay-Bridge-Secret or Authorization: Bearer token.',
-      });
-      return;
-    }
-
+  async function handleBankAlertIngestBody(req: Request, res: Response) {
     const body = req.body ?? {};
     const result = verificationStore.ingestBankAlert({
       rawText:
@@ -784,6 +865,33 @@ async function startServer() {
       confirmedSession: result.confirmedSession || null,
       webhookOutcome,
     });
+  }
+
+  // Zero-Key Personal Bank SMS / Email Alert Hook (works from any phone forwarder without BANK_BRIDGE_SECRET)
+  app.post('/api/v1/bank-alerts/hook/:hookId', async (req, res) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const rate = bankHookLimiter.allow(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({ error: 'Too many bank alert requests. Please retry shortly.' });
+      return;
+    }
+    const hookId = String(req.params.hookId || '');
+    if (!runtimeVault.isValidBankHookId(hookId)) {
+      res.status(401).json({ error: 'Invalid or rotated bank alert forwarder URL.' });
+      return;
+    }
+    await handleBankAlertIngestBody(req, res);
+  });
+
+  // Real Bank SMS / Email Alert Ingestion Bridge (same-origin console or optional server auth)
+  app.post('/api/v1/bank-alerts/ingest', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req, true)) {
+      res.status(401).json({
+        error: 'Unauthorized. Use your personal Bank Alert Forwarder URL from Receive Money.',
+      });
+      return;
+    }
+    await handleBankAlertIngestBody(req, res);
   });
 
   // Manual Merchant Confirmation (confirms session on server + fires real outbound HMAC webhook)

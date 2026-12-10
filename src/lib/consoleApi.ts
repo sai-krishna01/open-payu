@@ -110,3 +110,29 @@ export async function merchantApiFetch(path: string, init?: RequestInit): Promis
   headers.set('X-Requested-With', 'AegisPayConsole');
   return fetch(path, { ...init, headers });
 }
+
+export interface BankHookInfo {
+  hookPath: string;
+  hookUrl: string;
+}
+
+export async function getPersonalBankHook(): Promise<BankHookInfo | null> {
+  try {
+    const res = await merchantApiFetch('/api/gateway/bank-hook');
+    if (!res.ok) return null;
+    return (await res.json()) as BankHookInfo;
+  } catch {
+    return null;
+  }
+}
+
+export async function rotatePersonalBankHook(): Promise<BankHookInfo | null> {
+  try {
+    const res = await merchantApiFetch('/api/gateway/bank-hook/rotate', { method: 'POST' });
+    if (!res.ok) return null;
+    return (await res.json()) as BankHookInfo;
+  } catch {
+    return null;
+  }
+}
+

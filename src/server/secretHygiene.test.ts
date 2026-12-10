@@ -86,3 +86,37 @@ test('no source, test, or config file contains hardcoded API keys or webhook sec
 
   assert.deepEqual(findings, []);
 });
+
+test('app operates completely standalone without external Firebase, Stripe, Razorpay, or env secret keys', () => {
+  const envExample = fs.readFileSync(path.join(ROOT_DIR, '.env.example'), 'utf8');
+  const forbiddenEnvKeys = [
+    'BANK_BRIDGE_SECRET',
+    'FIREBASE_API_KEY',
+    'FIREBASE_APP_ID',
+    'FIREBASE_AUTH_DOMAIN',
+    'FIREBASE_DATABASE_ID',
+    'FIREBASE_MESSAGING_SENDER_ID',
+    'FIREBASE_PROJECT_ID',
+    'FIREBASE_STORAGE_BUCKET',
+    'GATEWAY_API_KEY',
+    'GATEWAY_WEBHOOK_SECRET',
+    'RAZORPAY_KEY_ID',
+    'RAZORPAY_KEY_SECRET',
+    'STRIPE_SECRET_KEY',
+  ];
+  for (const keyName of forbiddenEnvKeys) {
+    assert.equal(
+      envExample.includes(keyName),
+      false,
+      `.env.example should not require ${keyName}`
+    );
+  }
+
+  const appSource = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+  assert.equal(
+    /from\s+['"][^'"]*firebase|from\s+['"]\.\/lib\/gatewayStore['"]|signInWithPopup/i.test(appSource),
+    false,
+    'src/App.tsx must not import or call Firebase/Firestore'
+  );
+});
+

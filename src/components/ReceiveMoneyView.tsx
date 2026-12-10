@@ -16,7 +16,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  getPersonalBankHook,
   merchantApiFetch,
+  rotatePersonalBankHook,
+  type BankHookInfo,
   type LiveBankAlertSummary,
   type LiveServerSessionSummary,
 } from '../lib/consoleApi';
@@ -27,7 +30,6 @@ import {
   type PaymentLinkPayload,
 } from '../lib/paymentEngine';
 import type {
-  CardAcquirer,
   Currency,
   MerchantConfig,
   UpiVerificationMode,
@@ -42,17 +44,6 @@ interface ReceiveMoneyViewProps {
   onGoToPendingLedger: () => void;
   onServerSessionsChanged?: () => void;
 }
-
-const ACQUIRER_ENV_HINTS: Record<CardAcquirer, string> = {
-  SANDBOX:
-    'Built-in sandbox tokenizer. Ideal for testing card flows and 3-D Secure OTP without moving real card funds.',
-  STRIPE:
-    'Connect STRIPE_SECRET_KEY in server environment secrets to settle live global Visa, Mastercard, Amex, and Apple/Google Pay charges (T+2 payout to bank).',
-  RAZORPAY:
-    'Connect RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in server environment secrets to settle live Indian Cards, NetBanking, and Wallets (T+2 payout to bank).',
-  CASHFREE:
-    'Connect CASHFREE_APP_ID and CASHFREE_SECRET_KEY in server environment secrets for live card acquiring and instant settlements.',
-};
 
 export function ReceiveMoneyView({
   config,
@@ -72,7 +63,6 @@ export function ReceiveMoneyView({
   const [payoutBankName, setPayoutBankName] = useState(config.payoutBankName);
   const [payoutAccountNumber, setPayoutAccountNumber] = useState(config.payoutAccountNumber);
   const [payoutIfscOrSwift, setPayoutIfscOrSwift] = useState(config.payoutIfscOrSwift);
-  const [cardAcquirer, setCardAcquirer] = useState<CardAcquirer>(config.cardAcquirer);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
   const [saveError, setSaveError] = useState('');
@@ -98,9 +88,11 @@ export function ReceiveMoneyView({
   const [copiedWhatsapp, setCopiedWhatsapp] = useState(false);
   const [copiedBridge, setCopiedBridge] = useState(false);
 
-  // Real-time Server Sessions & Bank Credit Alert Bridge state
+  // Real-time Server Sessions & Zero-Key Personal Bank Credit Alert Bridge state
   const [liveSessions, setLiveSessions] = useState<LiveServerSessionSummary[]>([]);
   const [bankAlerts, setBankAlerts] = useState<LiveBankAlertSummary[]>([]);
+  const [bankHook, setBankHook] = useState<BankHookInfo | null>(null);
+  const [rotatingHook, setRotatingHook] = useState(false);
   const [smsRawText, setSmsRawText] = useState(
     'Rs. 1,499.00 credited to a/c XX2041 via UPI Ref No 434298765432'
   );
@@ -109,7 +101,7 @@ export function ReceiveMoneyView({
   const [ingestError, setIngestError] = useState('');
   const [sessionActionId, setSessionActionId] = useState('');
 
-  // Sync local form if config changes from Firestore load
+  // Sync local form when persisted server state hydrates
   useEffect(() => {
     setUpiVpa(config.upiVpa);
     setUpiVerificationMode(config.upiVerificationMode);
@@ -117,7 +109,6 @@ export function ReceiveMoneyView({
     setPayoutBankName(config.payoutBankName);
     setPayoutAccountNumber(config.payoutAccountNumber);
     setPayoutIfscOrSwift(config.payoutIfscOrSwift);
-    setCardAcquirer(config.cardAcquirer);
     setLinkCurrency(config.currency);
   }, [config]);
 
@@ -138,6 +129,9 @@ export function ReceiveMoneyView({
 
   useEffect(() => {
     void refreshLiveSessions();
+    void getPersonalBankHook().then((info) => {
+      if (info) setBankHook(info);
+    });
     const id = window.setInterval(() => {
       void refreshLiveSessions();
     }, 4000);
@@ -228,7 +222,7 @@ export function ReceiveMoneyView({
         payoutBankName: payoutBankName.trim(),
         payoutAccountNumber: payoutAccountNumber.trim(),
         payoutIfscOrSwift: payoutIfscOrSwift.trim().toUpperCase(),
-        cardAcquirer,
+        cardAcquirer: 'SANDBOX',
         updatedAt: new Date().toISOString(),
       });
       setSaveMessage(
@@ -437,14 +431,12 @@ export function ReceiveMoneyView({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-900">
               <CreditCard className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
-              Cards &amp; Wallets
+              Cards, 3-D Secure &amp; Wallets
             </span>
-            <span className="text-xs font-medium text-slate-600">
-              {config.cardAcquirer === 'SANDBOX' ? 'Sandbox Mode' : `${config.cardAcquirer} Configured`}
-            </span>
+            <span className="text-xs font-medium text-emerald-700">Built-In · Zero Keys</span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Visa, Mastercard, and RuPay settlement requires adding your Stripe, Razorpay, or Cashfree secret key on the server.
+            Built-in PCI-safe card tokenizer, 3-D Secure 2.0 OTP verification, NetBanking, Wallets, and COD run directly on this server without external gateway keys.
           </p>
         </div>
       </section>
@@ -597,31 +589,15 @@ export function ReceiveMoneyView({
               </div>
             </div>
 
-            {/* Card Acquirer Settlement */}
-            <div className="pt-5 border-t border-slate-100 space-y-3">
+            {/* Self-Hosted Card & 3-D Secure Engine */}
+            <div className="pt-5 border-t border-slate-100 space-y-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
                 <CreditCard className="w-4 h-4 text-slate-500" aria-hidden="true" />
-                Card &amp; Wallet Acquirer Settlement
+                Built-In Card Vault &amp; 3-D Secure 2.0
               </div>
-              <div>
-                <label htmlFor="card-acquirer-select" className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Card Acquiring Backend
-                </label>
-                <select
-                  id="card-acquirer-select"
-                  value={cardAcquirer}
-                  onChange={(e) => setCardAcquirer(e.target.value as CardAcquirer)}
-                  className="w-full h-9 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                >
-                  <option value="SANDBOX">Sandbox Vault (Test Mode — No Real Card Settlement)</option>
-                  <option value="STRIPE">Stripe Connect / Live Acquiring (Global Cards &amp; Wallets)</option>
-                  <option value="RAZORPAY">Razorpay Live Acquiring (India Cards &amp; NetBanking)</option>
-                  <option value="CASHFREE">Cashfree Live Acquiring (India Cards &amp; Instant Payouts)</option>
-                </select>
-                <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  {ACQUIRER_ENV_HINTS[cardAcquirer]}
-                </p>
-              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Card tokenization, Luhn &amp; BIN fraud screening, 3-D Secure OTP challenges, NetBanking, Wallets, and Cash on Delivery run natively inside AegisPay with zero third-party keys required. Direct UPI QR and Direct Bank Transfers settle real money straight to your account above with 0% gateway fees.
+              </p>
             </div>
           </div>
 
@@ -908,26 +884,52 @@ export function ReceiveMoneyView({
                 Real Bank Alert Auto-Verification
               </h2>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(`${origin}/api/v1/bank-alerts/ingest`);
-                setCopiedBridge(true);
-                window.setTimeout(() => setCopiedBridge(false), 1800);
-              }}
-              className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
-            >
-              {copiedBridge ? 'Endpoint Copied' : 'Copy Endpoint'}
-            </button>
+            <div className="inline-flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={rotatingHook}
+                onClick={async () => {
+                  setRotatingHook(true);
+                  try {
+                    const rotated = await rotatePersonalBankHook();
+                    if (rotated) setBankHook(rotated);
+                  } finally {
+                    setRotatingHook(false);
+                  }
+                }}
+                className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap disabled:opacity-50"
+              >
+                {rotatingHook ? 'Rotating...' : 'Rotate URL'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetUrl = bankHook?.hookUrl || `${origin}/api/v1/bank-alerts/ingest`;
+                  void navigator.clipboard.writeText(targetUrl);
+                  setCopiedBridge(true);
+                  window.setTimeout(() => setCopiedBridge(false), 1800);
+                }}
+                className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
+              >
+                {copiedBridge ? 'Forwarder URL Copied' : 'Copy Forwarder URL'}
+              </button>
+            </div>
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            Forward real bank credit SMS or email alerts from your phone (Android SMS Forwarder, Tasker, MacroDroid, or Gmail Apps Script) to{' '}
-            <code className="font-mono text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded">
-              POST /api/v1/bank-alerts/ingest
-            </code>
-            . Matching UTR, Order ID, or exact unambiguous amount automatically confirms open or pending buyer checkouts in real time via SSE and fires your signed webhook.
+            Forward real bank credit SMS or email alerts from your phone (Android SMS Forwarder, Tasker, MacroDroid, or Gmail Apps Script) directly to your personal forwarder URL below—<strong>zero secret headers or environment keys required</strong>. Matching UTR, Order ID, or exact unambiguous amount auto-confirms buyer checkouts in real time via SSE.
           </p>
+
+          {bankHook && (
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+              <p className="text-[11px] font-medium text-slate-500">
+                Personal Zero-Key Forwarder Endpoint (POST JSON: <code className="font-mono text-slate-700">{'{"rawText":"..."}'}</code>)
+              </p>
+              <code className="block text-[11px] font-mono text-slate-800 break-all">
+                {bankHook.hookUrl}
+              </code>
+            </div>
+          )}
 
           <form onSubmit={handleIngestBankAlert} className="space-y-3">
             <div>

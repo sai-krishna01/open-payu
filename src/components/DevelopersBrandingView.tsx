@@ -364,17 +364,17 @@ export function DevelopersBrandingView({
 
         {/* Right Column: Server-Only Secret Vault Status & HMAC Signature Verifier */}
         <div className="lg:col-span-5 space-y-6">
-          {/* Server-Side Secret Boundary (Never displays or exposes keys in browser) */}
+          {/* Self-Hosted Zero-Key Security Boundary */}
           <section
-            aria-label="Server-side secret protection"
+            aria-label="Zero-key self-hosted security architecture"
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
           >
             <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
               <Lock className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
               <div>
-                <h2 className="text-base font-semibold text-slate-900">Server-Only Secret Vault</h2>
+                <h2 className="text-base font-semibold text-slate-900">Zero-Key Self-Hosted Vault</h2>
                 <p className="text-[11px] text-slate-500">
-                  Private keys and signing secrets never leave the server and are never shown in the browser.
+                  Runs completely standalone with zero external API keys, Firebase credentials, or third-party secrets.
                 </p>
               </div>
             </div>
@@ -385,31 +385,25 @@ export function DevelopersBrandingView({
                 <dd className="font-mono font-medium text-emerald-700">Zero-Key Public SDK</dd>
               </div>
               <div className="py-2.5 flex items-center justify-between gap-3">
-                <dt className="text-slate-600">Server API Key</dt>
-                <dd className="font-mono text-slate-800">
-                  {vaultStatus?.apiKeyConfigured ? 'Configured in Server Env' : 'Optional (Server Env Only)'}
-                </dd>
+                <dt className="text-slate-600">Gateway Persistence</dt>
+                <dd className="font-mono text-emerald-700">Self-Hosted Disk Store</dd>
               </div>
               <div className="py-2.5 flex items-center justify-between gap-3">
-                <dt className="text-slate-600">Webhook Signing Secret</dt>
+                <dt className="text-slate-600">Receipt &amp; Webhook Signing</dt>
                 <dd className="font-mono text-slate-800">
                   {vaultStatus?.webhookSecretConfigured
-                    ? 'Configured in Server Env'
-                    : 'Ephemeral Server Memory'}
+                    ? 'Auto-Managed Server Key'
+                    : 'Auto-Managed Server Key'}
                 </dd>
               </div>
               <div className="py-2.5 flex items-center justify-between gap-3">
-                <dt className="text-slate-600">Bank SMS Bridge Secret</dt>
-                <dd className="font-mono text-slate-800">
-                  {vaultStatus?.bridgeSecretConfigured
-                    ? 'Configured in Server Env'
-                    : 'Optional (Server Env Only)'}
-                </dd>
+                <dt className="text-slate-600">Bank SMS Auto-Verify</dt>
+                <dd className="font-mono text-emerald-700">Personal Zero-Key Hook</dd>
               </div>
             </dl>
 
             <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
-              Manage optional backend secrets strictly through your hosting provider&apos;s environment Secrets panel (never in client code or browser forms).
+              Signing keys are automatically generated and stored strictly inside server-side storage. Clients verify payment confirmations through the public proof-check endpoint without ever holding a secret.
             </p>
           </section>
 

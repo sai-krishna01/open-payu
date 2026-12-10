@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   Code2,
   CreditCard,
+  HardDrive,
   Landmark,
   LayoutDashboard,
   ListChecks,
-  LogIn,
-  LogOut,
   Menu,
   Plus,
   Shield,
@@ -22,24 +20,7 @@ import { ReceiveMoneyView } from './components/ReceiveMoneyView';
 import { SecurityShieldView } from './components/SecurityShieldView';
 import { TransactionsView } from './components/TransactionsView';
 import { merchantApiFetch, type LiveServerSessionSummary } from './lib/consoleApi';
-import {
-  ensureFirebaseReady,
-  getFirebaseAuth,
-  googleProvider,
-  hasCloudSyncOptIn,
-  setCloudSyncOptIn,
-} from './lib/firebase';
 import { mergeServerSessionsIntoLedger } from './lib/sessionLedger';
-import {
-  createBannedDeviceCloud,
-  createTransactionCloud,
-  createWebhookDeliveryCloud,
-  deleteBannedDeviceCloud,
-  loadMerchantCloudState,
-  saveMerchantConfigCloud,
-  toggleBannedDeviceCloud,
-  updateTransactionCloud,
-} from './lib/gatewayStore';
 import {
   buildPaymentLinkUrl,
   parsePaymentLinkParams,
@@ -122,22 +103,21 @@ function GatewayConsole() {
     return parsePaymentLinkParams(window.location.search);
   });
 
-  // Auth & Cloud sync state
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [syncLoading, setSyncLoading] = useState(false);
-  const [authNotice, setAuthNotice] = useState('');
+  // Self-hosted server persistence state (zero Firebase or external keys required)
+  const [stateLoading, setStateLoading] = useState(false);
 
-  // Core gateway state (starts hydrated with deterministic sandbox data, switches to Firestore when signed in)
-  const [config, setConfig] = useState<MerchantConfig>(() => createDefaultMerchantConfig());
+  // Core gateway state (hydrated from self-hosted server disk store on mount)
+  const [config, setConfig] = useState<MerchantConfig>(() =>
+    createDefaultMerchantConfig('self_hosted_merchant')
+  );
   const [transactions, setTransactions] = useState<TransactionRecord[]>(() =>
-    createSeedTransactions()
+    createSeedTransactions('self_hosted_merchant')
   );
   const [bannedDevices, setBannedDevices] = useState<BannedDevice[]>(() =>
-    createSeedBannedDevices()
+    createSeedBannedDevices('self_hosted_merchant')
   );
   const [webhooks, setWebhooks] = useState<WebhookDelivery[]>(() =>
-    createSeedWebhookDeliveries()
+    createSeedWebhookDeliveries('self_hosted_merchant')
   );
   const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
   const [attemptTimestamps, setAttemptTimestamps] = useState<number[]>([]);
@@ -155,30 +135,37 @@ function GatewayConsole() {
     });
   }, []);
 
-  // Subscribe to Firebase Auth only if the merchant previously enabled Cloud Sync
+  // Hydrate full console state from self-hosted server storage (no Firebase or sign-in required)
   useEffect(() => {
-    if (!hasCloudSyncOptIn()) {
-      setAuthReady(true);
-      return;
-    }
+    if (liveSessionRoute) return;
     let cancelled = false;
-    let unsubscribe: (() => void) | null = null;
-    void ensureFirebaseReady().then((services) => {
-      if (cancelled) return;
-      if (!services) {
-        setAuthReady(true);
-        return;
+    async function loadSelfHostedState() {
+      setStateLoading(true);
+      try {
+        const res = await merchantApiFetch('/api/gateway/state');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          config?: MerchantConfig;
+          transactions?: TransactionRecord[];
+          bannedDevices?: BannedDevice[];
+          webhooks?: WebhookDelivery[];
+        };
+        if (cancelled) return;
+        if (data.config) setConfig(data.config);
+        if (Array.isArray(data.transactions)) setTransactions(data.transactions);
+        if (Array.isArray(data.bannedDevices)) setBannedDevices(data.bannedDevices);
+        if (Array.isArray(data.webhooks)) setWebhooks(data.webhooks);
+      } catch {
+        // Keep seeded defaults if offline
+      } finally {
+        if (!cancelled) setStateLoading(false);
       }
-      unsubscribe = onAuthStateChanged(services.auth, (firebaseUser) => {
-        setUser(firebaseUser);
-        setAuthReady(true);
-      });
-    });
+    }
+    void loadSelfHostedState();
     return () => {
       cancelled = true;
-      unsubscribe?.();
     };
-  }, []);
+  }, [liveSessionRoute]);
 
   // Keep standalone & live server checkout synced with browser back/forward navigation
   useEffect(() => {
@@ -258,67 +245,37 @@ function GatewayConsole() {
     return () => window.clearInterval(id);
   }, [liveSessionRoute, standaloneSession]);
 
-  // Load Firestore data when authenticated
-  useEffect(() => {
-    if (!authReady) return;
-    if (!user) {
-      setConfig(createDefaultMerchantConfig('sandbox_merchant'));
-      setTransactions(createSeedTransactions('sandbox_merchant'));
-      setBannedDevices(createSeedBannedDevices('sandbox_merchant'));
-      setWebhooks(createSeedWebhookDeliveries('sandbox_merchant'));
-      return;
-    }
-
-    let cancelled = false;
-    async function syncFromCloud() {
-      if (!user) return;
-      setSyncLoading(true);
-      try {
-        const cloud = await loadMerchantCloudState(user.uid, user.email);
-        if (!cancelled) {
-          setConfig(cloud.config);
-          setTransactions(cloud.transactions);
-          setBannedDevices(cloud.bannedDevices);
-          setWebhooks(cloud.webhooks);
-        }
-      } finally {
-        if (!cancelled) setSyncLoading(false);
-      }
-    }
-
-    void syncFromCloud();
-    return () => {
-      cancelled = true;
-    };
-  }, [authReady, user]);
-
-  async function handleGoogleSignIn() {
-    setAuthNotice('');
+  async function persistTransaction(tx: TransactionRecord) {
     try {
-      const services = await ensureFirebaseReady();
-      if (!services) {
-        setAuthNotice(
-          'Optional Cloud Sync is not configured on this host. Local server storage remains active.'
-        );
-        return;
-      }
-      const result = await signInWithPopup(services.auth, googleProvider);
-      setCloudSyncOptIn(true);
-      setUser(result.user);
-      setAuthReady(true);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Sign-in cancelled.';
-      setAuthNotice(msg);
+      await merchantApiFetch('/api/gateway/state/transactions', {
+        method: 'POST',
+        body: JSON.stringify(tx),
+      });
+    } catch {
+      // Non-fatal local persistence error
     }
   }
 
-  async function handleSignOut() {
-    setCloudSyncOptIn(false);
-    const activeAuth = getFirebaseAuth();
-    if (activeAuth) {
-      await signOut(activeAuth);
+  async function persistBannedDevices(nextDevices: BannedDevice[]) {
+    try {
+      await merchantApiFetch('/api/gateway/state/banned-devices', {
+        method: 'PUT',
+        body: JSON.stringify({ devices: nextDevices }),
+      });
+    } catch {
+      // Non-fatal local persistence error
     }
-    setUser(null);
+  }
+
+  async function persistWebhookDelivery(delivery: WebhookDelivery) {
+    try {
+      await merchantApiFetch('/api/gateway/state/webhooks', {
+        method: 'POST',
+        body: JSON.stringify(delivery),
+      });
+    } catch {
+      // Non-fatal local persistence error
+    }
   }
 
   async function signAndLogWebhook(tx: TransactionRecord, eventName: string) {
@@ -349,7 +306,7 @@ function GatewayConsole() {
       };
       const delivery: WebhookDelivery = {
         id: data.deliveryId,
-        ownerId: user?.uid || config.ownerId,
+        ownerId: config.ownerId,
         transactionId: tx.id,
         event: eventName,
         endpoint: config.webhookUrl || 'No webhook configured',
@@ -360,9 +317,7 @@ function GatewayConsole() {
         createdAt: new Date().toISOString(),
       };
       setWebhooks((prev) => [delivery, ...prev]);
-      if (user) {
-        await createWebhookDeliveryCloud(user.uid, delivery);
-      }
+      await persistWebhookDelivery(delivery);
     } catch {
       // Non-fatal webhook dispatch failure
     }
@@ -370,29 +325,19 @@ function GatewayConsole() {
 
   async function handleSaveConfig(next: MerchantConfig) {
     setConfig(next);
-    if (user) {
-      await saveMerchantConfigCloud(user.uid, next);
-    }
-    // Sync payout identity to server default profile so zero-key embeds immediately use updated UPI/Bank
     try {
-      await merchantApiFetch('/api/gateway/merchant-profile', {
-        method: 'POST',
-        body: JSON.stringify({
-          merchantName: next.brandName,
-          merchantSupportEmail: next.supportEmail,
-          accentColor: next.accentColor,
-          currency: next.currency,
-          merchantVpa: next.upiVpa,
-          payoutAccountName: next.payoutAccountName,
-          payoutBankName: next.payoutBankName,
-          payoutAccountNumber: next.payoutAccountNumber,
-          payoutIfscOrSwift: next.payoutIfscOrSwift,
-          webhookUrl: next.webhookUrl,
-          upiVerificationMode: next.upiVerificationMode,
-        }),
+      const res = await merchantApiFetch('/api/gateway/state/config', {
+        method: 'PUT',
+        body: JSON.stringify(next),
       });
+      if (res.ok) {
+        const saved = (await res.json()) as { config?: MerchantConfig };
+        if (saved.config) {
+          setConfig(saved.config);
+        }
+      }
     } catch {
-      // Non-fatal profile sync error
+      // Non-fatal server persistence error
     }
   }
 
@@ -401,12 +346,10 @@ function GatewayConsole() {
     setAttemptTimestamps((prev) => [...prev.filter((t) => nowMs - t < 60_000), nowMs]);
     const ownerTx: TransactionRecord = {
       ...tx,
-      ownerId: user?.uid || config.ownerId,
+      ownerId: config.ownerId,
     };
     setTransactions((prev) => [ownerTx, ...prev]);
-    if (user) {
-      await createTransactionCloud(user.uid, ownerTx);
-    }
+    await persistTransaction(ownerTx);
     if (ownerTx.status === 'CAPTURED' || ownerTx.status === 'BLOCKED') {
       const eventName =
         ownerTx.status === 'CAPTURED' ? 'payment.captured' : 'payment.blocked';
@@ -436,16 +379,8 @@ function GatewayConsole() {
       })
     );
 
-    if (user) {
-      await updateTransactionCloud(txId, {
-        status: patch.status,
-        threeDsStatus: patch.threeDsStatus,
-        utr: patch.utr,
-        webhookStatus: patch.webhookStatus,
-      });
-    }
-
     if (updatedRecord) {
+      await persistTransaction(updatedRecord);
       await signAndLogWebhook(
         updatedRecord,
         success ? 'payment.captured' : 'payment.failed'
@@ -462,12 +397,7 @@ function GatewayConsole() {
     };
     setTransactions((prev) => prev.map((item) => (item.id === tx.id ? updated : item)));
     if (selectedTx?.id === tx.id) setSelectedTx(updated);
-    if (user) {
-      await updateTransactionCloud(tx.id, {
-        status: 'REFUNDED',
-        webhookStatus: 'DELIVERED',
-      });
-    }
+    await persistTransaction(updated);
     await signAndLogWebhook(updated, 'payment.refunded');
   }
 
@@ -500,13 +430,7 @@ function GatewayConsole() {
     };
     setTransactions((prev) => prev.map((item) => (item.id === tx.id ? updated : item)));
     if (selectedTx?.id === tx.id) setSelectedTx(updated);
-    if (user) {
-      await updateTransactionCloud(tx.id, {
-        status: 'CAPTURED',
-        utr,
-        webhookStatus: 'DELIVERED',
-      });
-    }
+    await persistTransaction(updated);
     await signAndLogWebhook(updated, 'payment.captured');
   }
 
@@ -537,12 +461,7 @@ function GatewayConsole() {
     };
     setTransactions((prev) => prev.map((item) => (item.id === tx.id ? updated : item)));
     if (selectedTx?.id === tx.id) setSelectedTx(updated);
-    if (user) {
-      await updateTransactionCloud(tx.id, {
-        status: 'FAILED',
-        webhookStatus: 'DELIVERED',
-      });
-    }
+    await persistTransaction(updated);
     await signAndLogWebhook(updated, 'payment.failed');
   }
 
@@ -587,46 +506,39 @@ function GatewayConsole() {
     const now = new Date().toISOString();
     const entry: BannedDevice = {
       id: `ban_${Date.now().toString(36)}`,
-      ownerId: user?.uid || config.ownerId,
+      ownerId: config.ownerId,
       fingerprint,
       reason,
       active: true,
       createdAt: now,
       updatedAt: now,
     };
-    setBannedDevices((prev) => [entry, ...prev]);
-    if (user) {
-      await createBannedDeviceCloud(user.uid, entry);
-    }
+    const nextList = [entry, ...bannedDevices];
+    setBannedDevices(nextList);
+    await persistBannedDevices(nextList);
   }
 
   async function handleToggleBannedDevice(device: BannedDevice) {
     const nextActive = !device.active;
-    setBannedDevices((prev) =>
-      prev.map((d) =>
-        d.id === device.id
-          ? { ...d, active: nextActive, updatedAt: new Date().toISOString() }
-          : d
-      )
+    const nextList = bannedDevices.map((d) =>
+      d.id === device.id
+        ? { ...d, active: nextActive, updatedAt: new Date().toISOString() }
+        : d
     );
-    if (user) {
-      await toggleBannedDeviceCloud(device.id, nextActive);
-    }
+    setBannedDevices(nextList);
+    await persistBannedDevices(nextList);
   }
 
   async function handleDeleteBannedDevice(deviceId: string) {
-    setBannedDevices((prev) => prev.filter((d) => d.id !== deviceId));
-    if (user) {
-      await deleteBannedDeviceCloud(deviceId);
-    }
+    const nextList = bannedDevices.filter((d) => d.id !== deviceId);
+    setBannedDevices(nextList);
+    await persistBannedDevices(nextList);
   }
 
   async function handleRecordWebhook(delivery: WebhookDelivery) {
-    const entry = { ...delivery, ownerId: user?.uid || config.ownerId };
+    const entry = { ...delivery, ownerId: config.ownerId };
     setWebhooks((prev) => [entry, ...prev]);
-    if (user) {
-      await createWebhookDeliveryCloud(user.uid, entry);
-    }
+    await persistWebhookDelivery(entry);
   }
 
   const activeBannedFingerprints = useMemo(
@@ -640,8 +552,8 @@ function GatewayConsole() {
   }, [attemptTimestamps]);
 
   const mergedTransactions = useMemo(
-    () => mergeServerSessionsIntoLedger(transactions, serverSessions, user?.uid || config.ownerId),
-    [transactions, serverSessions, user?.uid, config.ownerId]
+    () => mergeServerSessionsIntoLedger(transactions, serverSessions, config.ownerId),
+    [transactions, serverSessions, config.ownerId]
   );
 
   const pendingBankReviewCount = useMemo(
@@ -747,39 +659,15 @@ function GatewayConsole() {
           })}
         </nav>
 
-        {/* Cloud Persistence / Account Footer */}
-        <div className="p-4 border-t border-slate-800/80 space-y-2.5">
-          {user ? (
-            <>
-              <div className="text-xs">
-                <p className="font-medium text-white truncate">{user.displayName || 'Merchant Admin'}</p>
-                <p className="text-slate-400 truncate">{user.email}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-900 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors"
-              >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                Sign Out
-              </button>
-            </>
-          ) : (
-            <>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Local sandbox active. Sign in to sync your gateway rules and ledger to Firestore.
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignIn()}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-600 transition-colors"
-              >
-                <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                Sign In with Google
-              </button>
-              {authNotice && <p className="text-[11px] text-amber-400 break-words">{authNotice}</p>}
-            </>
-          )}
+        {/* Self-Hosted Persistence Footer */}
+        <div className="p-4 border-t border-slate-800/80 space-y-1.5">
+          <div className="flex items-center gap-2 text-xs font-medium text-white">
+            <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+            <span>Self-Hosted Storage</span>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Settings, ledger, fraud rules, and receipts persist automatically on this server with zero external API keys.
+          </p>
         </div>
       </aside>
 
@@ -820,24 +708,8 @@ function GatewayConsole() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-800">
-              {user ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSignOut()}
-                  className="w-full py-2 text-xs font-medium text-white bg-slate-800 rounded-lg"
-                >
-                  Sign Out ({user.email})
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleGoogleSignIn()}
-                  className="w-full py-2 text-xs font-medium text-white bg-blue-700 rounded-lg"
-                >
-                  Sign In with Google
-                </button>
-              )}
+            <div className="p-4 border-t border-slate-800 text-xs text-slate-400">
+              Self-hosted persistence active · Zero external keys required
             </div>
           </div>
           <button
@@ -880,8 +752,8 @@ function GatewayConsole() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1280px] w-full mx-auto">
-          {syncLoading ? (
-            <div className="space-y-4 animate-pulse" aria-label="Loading cloud workspace">
+          {stateLoading ? (
+            <div className="space-y-4 animate-pulse" aria-label="Loading gateway workspace">
               <div className="h-8 w-56 bg-slate-200 rounded-lg" />
               <div className="h-28 w-full bg-slate-200 rounded-xl" />
               <div className="h-64 w-full bg-slate-200 rounded-xl" />

@@ -16,7 +16,11 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { merchantApiFetch, type LiveServerSessionSummary } from '../lib/consoleApi';
+import {
+  getPersonalBankHook,
+  merchantApiFetch,
+  type LiveServerSessionSummary,
+} from '../lib/consoleApi';
 import { formatCurrency } from '../lib/paymentEngine';
 import type { Currency, MerchantConfig } from '../types/gateway';
 
@@ -99,8 +103,8 @@ const TAB_GUIDANCE: Record<
   backend: {
     title: 'Custom Backends, Subscriptions, SaaS & Order Fulfillment Servers',
     summary:
-      'Read GATEWAY_API_KEY and GATEWAY_WEBHOOK_SECRET strictly from server environment variables (process.env). Never commit keys to Git or send them to browsers.',
-    keyRequirement: 'Server-side process.env only',
+      'Create server-locked checkout sessions via POST /api/v1/public/checkout and cryptographically verify official payment receipts via POST /api/v1/receipts/verify — with zero API keys or webhook secrets to manage.',
+    keyRequirement: 'Zero API keys · Zero secrets',
   },
   link: {
     title: 'WhatsApp, Email Invoices, Instagram Bio, Telegram & Inline Checkout Iframes',
@@ -111,8 +115,8 @@ const TAB_GUIDANCE: Record<
   bank: {
     title: 'Automatic Real-Time Payment Completion (Bank Credit SMS & Email Forwarding)',
     summary:
-      'Forward real bank credit SMS/email notifications to POST /api/v1/bank-alerts/ingest. Matching UTR, Order ID, or unambiguous exact amount auto-confirms open buyer checkouts instantly via SSE.',
-    keyRequirement: 'Bridge secret stored only on server + forwarder app',
+      'Forward real bank credit SMS/email notifications directly to your personal zero-key forwarder URL. Matching UTR, Order ID, or unambiguous exact amount auto-confirms open buyer checkouts instantly via SSE.',
+    keyRequirement: 'Zero secret headers · Personal hook URL',
   },
 };
 
@@ -166,6 +170,19 @@ export function ZeroKeyIntegrationSection({
   const [workbenchSampleUtr, setWorkbenchSampleUtr] = useState(() => generateSampleUtr());
   const [workbenchBusy, setWorkbenchBusy] = useState(false);
   const [workbenchEvents, setWorkbenchEvents] = useState<WorkbenchEvent[]>([]);
+  const [personalHookUrl, setPersonalHookUrl] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPersonalBankHook().then((info) => {
+      if (!cancelled && info?.hookUrl) {
+        setPersonalHookUrl(info.hookUrl);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const liveOrigin =
     typeof window !== 'undefined' && window.location.origin
@@ -412,34 +429,36 @@ const session = await res.json();
 const statusRes = await fetch('${liveOrigin}/api/v1/sessions/' + encodeURIComponent(session.id));
 const latest = await statusRes.json(); // status: 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED'`,
 
-    backend: `// Server-Only Backend Integration (Node.js / Express / Next.js Route Handler)
-// SECURITY: Store secrets ONLY in your hosting provider's environment variables — NEVER in frontend code or Git!
-import crypto from 'node:crypto';
+    backend: `// Server-to-Server Order Creation & Receipt Verification (Node.js / Express / Next.js / Python)
+// ZERO API keys, ZERO webhook secrets, and ZERO third-party SDK credentials required!
 
-// 1. Create a locked order session from your server (optional if using Zero-Key SDK):
-export async function createServerOrder(orderId, amount) {
-  const res = await fetch('${liveOrigin}/api/v1/sessions', {
+// 1. Create a tamper-proof server checkout session for your customer order:
+export async function createCheckoutSession(orderId, amount) {
+  const res = await fetch('${liveOrigin}/api/v1/public/checkout', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-API-Key': process.env.GATEWAY_API_KEY, // Loaded from server env ONLY
-    },
-    body: JSON.stringify({ orderId, amount, currency: '${currency}', description: '${escapeJs(safeDesc)}' }),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orderId,
+      amount,
+      currency: '${currency}',
+      description: '${escapeJs(safeDesc)}',${
+        includeExplicitUpi ? `\n      upiId: '${escapeJs(activeVpa)}',` : ''
+      }
+    }),
   });
-  return res.json();
+  return res.json(); // Returns { id, checkoutUrl, upiUri, upiQrDataUrl }
 }
 
-// 2. Verify outbound HMAC-SHA256 webhooks on your backend before fulfilling orders:
-export function verifyAegisPayWebhook(rawBody, timestampHeader, signatureHeader) {
-  const secret = process.env.GATEWAY_WEBHOOK_SECRET; // Loaded from server env ONLY
-  if (!secret || !timestampHeader || !signatureHeader) return false;
-  const expected = 'sha256=' + crypto
-    .createHmac('sha256', secret)
-    .update(timestampHeader + '.' + rawBody)
-    .digest('hex');
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(signatureHeader, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+// 2. Verify gateway payment confirmation directly before fulfilling the order (zero secrets needed):
+export async function verifyOrderPayment(sessionId, confirmationProof) {
+  const res = await fetch('${liveOrigin}/api/v1/receipts/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, confirmationProof }),
+  });
+  const result = await res.json();
+  // result.valid === true && result.gatewayConfirmed === true confirms authentic payment!
+  return result;
 }`,
 
     link: `# Option A — Instant Payment Link (WhatsApp, Email, Instagram Bio, Telegram, SMS)
@@ -454,17 +473,16 @@ ${directCheckoutUrl}
   allow="clipboard-write"
 ></iframe>`,
 
-    bank: `# Automatic Real-Time Payment Completion — Zero Manual Approval Needed!
+    bank: `# Automatic Real-Time Payment Completion — Zero Secret Headers or Env Keys Needed!
 # Configure Android SMS Forwarder / MacroDroid / Tasker / Gmail Apps Script to POST incoming bank credit alerts:
 #
-# Matching order (automatic):
+# Matching order (automatic & cross-session safe):
 #   1) Exact 12-digit UTR + exact amount
-#   2) Order ID (e.g. ORD_...) + exact amount  (auto-completes even if buyer never typed a UTR!)
-#   3) Single unambiguous open checkout matching exact amount + currency
+#   2) Unique active Order ID (e.g. ORD_...) + exact amount (auto-completes with zero UTR typing!)
+#   3) Single unambiguous open checkout matching exact amount + currency + merchant UPI
 #
-# SECURITY: Set BANK_BRIDGE_SECRET in your server environment and in your private phone forwarder ONLY.
-curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
-  -H "X-AegisPay-Bridge-Secret: YOUR_BANK_BRIDGE_SECRET" \\
+# Paste your personal forwarder URL (can be rotated anytime in Receive Money):
+curl -X POST ${personalHookUrl || `${liveOrigin}/api/v1/bank-alerts/hook/<your-personal-hook>`} \\
   -H "Content-Type: application/json" \\
   -d '{
     "rawText": "Rs. ${numericAmount}.00 credited to a/c XX2041 via UPI Ref No 434298765432 for ORD_1042"
@@ -1084,10 +1102,9 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
           </li>
 
           <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
-            <p className="font-semibold text-slate-900">3. Connect Bank Alert Auto-Verify</p>
+            <p className="font-semibold text-slate-900">3. Connect Zero-Key Bank Auto-Verify</p>
             <p className="leading-relaxed">
-              Forward incoming bank credit SMS or email alerts to{' '}
-              <code className="font-mono text-slate-900">/api/v1/bank-alerts/ingest</code>. Matching UTR, Order ID, or exact amount auto-completes buyer checkouts instantly via SSE and triggers{' '}
+              Copy your personal Bank Alert Forwarder URL from <strong className="text-slate-800">Receive Money</strong> (or the <strong className="text-slate-800">Auto-Verify SMS</strong> tab above). Matching UTR, Order ID, or exact amount auto-completes buyer checkouts instantly via SSE and triggers{' '}
               <code className="font-mono text-slate-900">onSuccess</code> /{' '}
               <code className="font-mono text-slate-900">returnUrl</code>.
             </p>
@@ -1096,12 +1113,11 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
           <li className="bg-white border border-slate-200 rounded-lg p-4 space-y-1.5">
             <p className="font-semibold text-slate-900 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
-              4. Isolate All Secrets on Server
+              4. Zero External Keys Required
             </p>
             <p className="leading-relaxed">
-              Set <code className="font-mono text-slate-900">GATEWAY_API_KEY</code>,{' '}
-              <code className="font-mono text-slate-900">GATEWAY_WEBHOOK_SECRET</code>, and{' '}
-              <code className="font-mono text-slate-900">BANK_BRIDGE_SECRET</code> only in your server&apos;s Environment Secrets panel. Never place keys in HTML, React, mobile builds, URLs, or Git commits.
+              No Firebase, Stripe, Razorpay, or custom API keys are needed. AegisPay persists state on your server, auto-manages signing keys internally, and lets any storefront verify receipts via{' '}
+              <code className="font-mono text-slate-900">/api/v1/receipts/verify</code> without leaking secrets.
             </p>
           </li>
         </ol>

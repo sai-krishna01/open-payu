@@ -25,8 +25,8 @@ AegisPay is a self-hostable, open-source payment gateway built for **Direct UPI 
 - **Multi-Method Checkout**: Supports Cards (PCI-safe server-side masked PAN tokenization + Luhn/BIN detection), Dynamic UPI QR, Direct Bank Transfer / NetBanking, Digital Wallets, and Cash on Delivery (COD).
 - **3-D Secure 2.0 OTP Challenge**: Configurable amount threshold triggers server-verified 6-digit OTP authentication with attempt locking.
 - **Fraud & Risk Shield**: Configurable transaction ceilings, per-device velocity limits, blocked card BIN lists, COD amount caps, and device fingerprint blocklists.
-- **Signed Outbound Webhooks**: Outbound `payment.confirmed` and `payment.rejected` webhooks are validated against private/local network addresses and signed with timing-safe **HMAC-SHA256** (`X-AegisPay-Signature` + `X-AegisPay-Timestamp`).
-- **Optional Firebase Cloud Sync**: Sign in with Google in the Merchant Console to persist branding, fraud rules, transactions, and webhook logs to Firestore.
+- **Signed Outbound Webhooks & Receipt Proofs**: Outbound `payment.confirmed` and `payment.rejected` webhooks and official receipt confirmation proofs are signed with a server-managed persistent **HMAC-SHA256** key (zero env configuration required).
+- **Zero-Key Self-Hosted Persistence**: Merchant settings, UPI/bank payout accounts, fraud rules, banned devices, ledger transactions, webhook logs, and checkout sessions persist automatically on disk under `data/`—no Firebase, database, or external API keys required.
 
 ---
 
@@ -42,23 +42,13 @@ cd aegispay-gateway
 npm install
 ```
 
-### 3. Configure Environment Variables
-Copy the example environment file:
-```bash
-cp .env.example .env
-```
-
-All variables below are optional for local development, and recommended before deploying publicly:
+### 3. Zero External Keys Required
+AegisPay works 100% out of the box with **no environment variables, no Firebase keys, no Stripe/Razorpay keys, and no API or webhook secrets** to configure.
 
 | Variable | Required? | Purpose |
 | --- | --- | --- |
 | `PORT` | Optional (default `3000`) | HTTP port for the Express + Vite server |
-| `APP_URL` | Optional | Public base URL (used as fallback when reverse-proxy headers are absent) |
-| `GATEWAY_API_KEY` | Recommended for prod | Protects authenticated backend session creation (`POST /api/v1/sessions`) and manual confirm/reject routes |
-| `GATEWAY_WEBHOOK_SECRET` | Recommended for prod | Secret key (16+ chars) used to sign outbound `X-AegisPay-Signature` HMAC-SHA256 webhooks |
-| `BANK_BRIDGE_SECRET` | Recommended for prod | Secret header (`X-AegisPay-Bridge-Secret`) used by your phone SMS/email forwarder to call `POST /api/v1/bank-alerts/ingest` |
-| `STRIPE_SECRET_KEY` | Optional | Required only if enabling live Stripe card settlement |
-| `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | Optional | Required only if enabling live Razorpay card settlement |
+| `APP_URL` | Optional | Public base URL fallback when reverse-proxy headers are absent |
 
 ### 4. Run Locally (Development)
 ```bash
@@ -89,12 +79,11 @@ Choose whichever method fits your workflow:
 - **Any Website or Mobile App (Zero API Keys)**: Open **Developers** to customize and copy an HTML button, JS/React snippet, Direct Link, Inline Iframe, or Mobile App snippet.
 
 ### Step 3: Real Payment Confirmation & Auto-Verification
-When a customer pays via UPI or Bank Transfer and submits their 12-digit Bank UTR:
-- **Automatic Confirmation (Recommended)**: Install any Android SMS Forwarder, Tasker, or MacroDroid app on the phone receiving your bank credit SMS alerts (or use a Gmail Apps Script for bank credit emails) and configure an HTTP POST rule:
-  - **URL**: `https://your-gateway-host/api/v1/bank-alerts/ingest`
-  - **Header**: `X-AegisPay-Bridge-Secret: <YOUR_BANK_BRIDGE_SECRET>`
+When a customer pays via UPI or Bank Transfer:
+- **Automatic Confirmation (Zero Secret Headers Needed)**: Install any Android SMS Forwarder, Tasker, or MacroDroid app on the phone receiving your bank credit SMS alerts (or use a Gmail Apps Script for bank credit emails) and configure an HTTP POST rule:
+  - **URL**: Copy your personal zero-key forwarder URL from **Receive Money -> Real Bank Alert Auto-Verification** (rotatable anytime)
   - **JSON Body**: `{ "rawText": "%SMS_BODY%" }`
-  - As soon as your bank SMS arrives matching the exact amount and 12-digit UTR, AegisPay confirms the order automatically, updates the customer's checkout screen within seconds, syncs to **Transactions** & **Overview**, and fires your signed webhook.
+  - As soon as your bank SMS arrives matching the UTR, Order ID, or exact unambiguous amount, AegisPay confirms the order automatically, issues an official receipt & confirmation proof, updates the customer's checkout screen via SSE, and syncs to **Transactions** & **Overview**.
 - **Manual 1-Click Confirmation**: Check your bank app, then click **Confirm** (or **Reject**) next to the pending order in **Receive Money -> Live Verified Payment Sessions** or **Transactions**.
 
 ---
@@ -164,37 +153,28 @@ const latest = await statusRes.json();
 
 ---
 
-## Optional Backend REST API & Webhook Verification
+## Zero-Key Server-to-Server Receipt Verification
 
-For server-to-server workflows where you want custom per-order webhooks:
+Backends can create locked checkout sessions and cryptographically verify official payment confirmations with **zero API keys and zero webhook secrets**:
 
 ```bash
-# Create an authenticated server checkout session
-curl -X POST https://your-gateway-host/api/v1/sessions \
-  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+# 1. Create a locked checkout session (no API key needed)
+curl -X POST https://your-gateway-host/api/v1/public/checkout \
   -H "Content-Type: application/json" \
   -d '{
     "orderId": "ORD_1001",
     "amount": 1499,
     "currency": "INR",
-    "description": "Pro Plan Subscription",
-    "merchantVpa": "yourbusiness@okhdfcbank",
-    "webhookUrl": "https://api.yourstore.com/webhooks/aegispay",
-    "returnUrl": "https://yourstore.com/thank-you"
+    "description": "Pro Plan Subscription"
   }'
-```
 
-Verify outbound `payment.confirmed` / `payment.rejected` webhooks using `X-AegisPay-Signature` and `X-AegisPay-Timestamp`:
-
-```js
-import crypto from 'node:crypto';
-
-export function verifyAegisWebhook(rawBody, timestamp, headerSig, secret) {
-  const expected =
-    'sha256=' +
-    crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(headerSig), Buffer.from(expected));
-}
+# 2. Verify a confirmed payment receipt proof before fulfilling the order
+curl -X POST https://your-gateway-host/api/v1/receipts/verify \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "cs_...",
+    "confirmationProof": "apv1_..."
+  }'
 ```
 
 ---
