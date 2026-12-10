@@ -4,13 +4,13 @@
  * WordPress/Shopify/WooCommerce store, or mobile WebView with ZERO API keys
  * and ZERO backend code required.
  *
- * Uses only safe DOM primitives (createElement/textContent) and enforces strict
- * postMessage origin verification against the serving gateway origin.
+ * Enforces strict per-session isolation (no timer/listener/callback crossing),
+ * real-time SSE + postMessage deduplication, and zero-key receipt verification.
  */
 export function buildEmbedSdkScript(gatewayOrigin: string): string {
   const safeOriginJson = JSON.stringify(gatewayOrigin.replace(/\/+$/, ''));
 
-  return `/* AegisPay Open-Source Zero-Key Checkout SDK v2.1 (MIT License) */
+  return `/* AegisPay Open-Source Zero-Key Checkout SDK v2.2 (MIT License) */
 (function (global) {
   'use strict';
 
@@ -29,12 +29,26 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
 
   var activeOverlay = null;
   var activeListener = null;
+  var activeWatcher = null;
+  var activeAutoCloseTimer = null;
+  var activeModalSessionId = '';
 
   function isValidSessionId(id) {
     return typeof id === 'string' && /^cs_[a-zA-Z0-9_-]{8,48}$/.test(id);
   }
 
-  function closeModal() {
+  function closeModal(expectedSessionId) {
+    if (expectedSessionId && activeModalSessionId && expectedSessionId !== activeModalSessionId) {
+      return;
+    }
+    if (activeAutoCloseTimer) {
+      global.clearTimeout(activeAutoCloseTimer);
+      activeAutoCloseTimer = null;
+    }
+    if (activeWatcher && typeof activeWatcher.stop === 'function') {
+      activeWatcher.stop();
+      activeWatcher = null;
+    }
     if (activeListener) {
       global.removeEventListener('message', activeListener);
       activeListener = null;
@@ -43,6 +57,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
       activeOverlay.parentNode.removeChild(activeOverlay);
     }
     activeOverlay = null;
+    activeModalSessionId = '';
   }
 
   /**
@@ -126,9 +141,54 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     });
   }
 
+  function getSessionStatus(sessionId) {
+    if (!isValidSessionId(sessionId)) {
+      return Promise.reject(new Error('Invalid sessionId'));
+    }
+    return fetch(GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId), {
+      cache: 'no-store'
+    }).then(function (res) {
+      if (!res.ok) throw new Error('Unable to fetch session status');
+      return res.json();
+    });
+  }
+
   /**
-   * Watches a payment session in real time via SSE with automatic polling fallback.
-   * Ideal for custom headless shopping carts, SPAs, and mobile WebViews.
+   * Fetches the official server-verified payment receipt & gateway confirmation proof (zero API keys).
+   */
+  function getReceipt(sessionId) {
+    if (!isValidSessionId(sessionId)) {
+      return Promise.reject(new Error('Invalid sessionId'));
+    }
+    return fetch(GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/receipt', {
+      cache: 'no-store'
+    }).then(function (res) {
+      return res.json().then(function (data) {
+        if (!res.ok) throw new Error((data && data.error) || 'Receipt unavailable');
+        return data;
+      });
+    });
+  }
+
+  /**
+   * Verifies a receipt's gateway confirmation proof directly against the gateway (zero API keys).
+   */
+  function verifyReceipt(sessionId, confirmationProof) {
+    if (!isValidSessionId(sessionId) || typeof confirmationProof !== 'string' || !confirmationProof) {
+      return Promise.reject(new Error('sessionId and confirmationProof are required.'));
+    }
+    return fetch(GATEWAY_ORIGIN + '/api/v1/receipts/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: sessionId, confirmationProof: confirmationProof })
+    }).then(function (res) {
+      return res.json();
+    });
+  }
+
+  /**
+   * Watches a single payment session in real time via SSE with automatic polling fallback.
+   * Strictly scoped to sessionId with monotonic terminal state protection.
    */
   function watchSession(sessionId, callbacks) {
     if (!isValidSessionId(sessionId)) {
@@ -153,7 +213,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     }
 
     function handleUpdate(data) {
-      if (stopped || !data || !data.status) return;
+      if (stopped || !data || data.id !== sessionId || !data.status) return;
       if (data.status !== lastStatus) {
         lastStatus = data.status;
         if (typeof cb.onStatus === 'function') cb.onStatus(data);
@@ -190,6 +250,24 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     return { stop: stop };
   }
 
+  function toReceiptPayload(raw) {
+    var r = raw || {};
+    return {
+      sessionId: r.sessionId || r.id || '',
+      receiptId: r.receiptId || '',
+      confirmationId: r.confirmationId || '',
+      orderId: r.orderId || '',
+      amount: r.amount,
+      currency: r.currency || 'INR',
+      status: r.status || 'CONFIRMED',
+      utr: r.utr || r.submittedUtr || '',
+      verifiedBy: r.verifiedBy || '',
+      verifiedAt: r.verifiedAt || '',
+      gatewayConfirmed: Boolean(r.gatewayConfirmed || r.status === 'CONFIRMED'),
+      confirmationProof: r.confirmationProof || ''
+    };
+  }
+
   function openCheckout(options) {
     var opts = options || {};
     var sessionId = opts.sessionId;
@@ -197,7 +275,9 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
       throw new Error('AegisPay.openCheckout requires a valid sessionId (cs_...).');
     }
 
+    // Tear down any previous modal, listener, watcher, or pending autoClose timer first
     closeModal();
+    activeModalSessionId = sessionId;
 
     var overlay = document.createElement('div');
     overlay.setAttribute('role', 'dialog');
@@ -253,7 +333,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     closeBtn.style.borderRadius = '6px';
     closeBtn.style.cursor = 'pointer';
     closeBtn.addEventListener('click', function () {
-      closeModal();
+      closeModal(sessionId);
       if (typeof opts.onClose === 'function') opts.onClose();
     });
 
@@ -261,7 +341,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     topBar.appendChild(closeBtn);
 
     var iframe = document.createElement('iframe');
-    iframe.title = 'AegisPay Checkout';
+    iframe.title = 'AegisPay Secure Checkout';
     iframe.src = GATEWAY_ORIGIN + '/?session=' + encodeURIComponent(sessionId) + '&embed=1';
     iframe.style.width = '100%';
     iframe.style.flex = '1';
@@ -274,6 +354,29 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     document.body.appendChild(overlay);
     activeOverlay = overlay;
 
+    // Strictly deliver terminal callbacks ONCE per sessionId (prevents duplicate or crossed callbacks)
+    var terminalDelivered = false;
+    function deliverTerminal(kind, rawReceipt) {
+      if (terminalDelivered || activeModalSessionId !== sessionId) return;
+      terminalDelivered = true;
+      if (activeWatcher && typeof activeWatcher.stop === 'function') {
+        activeWatcher.stop();
+        activeWatcher = null;
+      }
+      var receipt = toReceiptPayload(rawReceipt);
+      if (kind === 'confirmed') {
+        if (typeof opts.onSuccess === 'function') opts.onSuccess(receipt);
+        if (opts.autoClose) {
+          var delay = typeof opts.autoCloseDelayMs === 'number' ? opts.autoCloseDelayMs : 2200;
+          activeAutoCloseTimer = global.setTimeout(function () {
+            closeModal(sessionId);
+          }, Math.max(400, delay));
+        }
+      } else if (kind === 'rejected') {
+        if (typeof opts.onRejected === 'function') opts.onRejected(receipt);
+      }
+    }
+
     activeListener = function (event) {
       if (event.origin !== GATEWAY_ORIGIN) return;
       var msg = event.data;
@@ -281,23 +384,32 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
       if (msg.sessionId !== sessionId) return;
 
       if (msg.type === 'aegispay:confirmed') {
-        if (typeof opts.onSuccess === 'function') opts.onSuccess(msg.receipt || msg);
-        if (opts.autoClose) {
-          var delay = typeof opts.autoCloseDelayMs === 'number' ? opts.autoCloseDelayMs : 1600;
-          global.setTimeout(function () {
-            closeModal();
-          }, Math.max(300, delay));
-        }
+        deliverTerminal('confirmed', msg.receipt || msg);
       } else if (msg.type === 'aegispay:rejected') {
-        if (typeof opts.onRejected === 'function') opts.onRejected(msg.receipt || msg);
+        deliverTerminal('rejected', msg.receipt || msg);
       } else if (msg.type === 'aegispay:closed') {
-        closeModal();
+        closeModal(sessionId);
         if (typeof opts.onClose === 'function') opts.onClose();
       }
     };
     global.addEventListener('message', activeListener);
 
-    return { close: closeModal, sessionId: sessionId };
+    // Parallel SSE backup watcher so onSuccess still fires reliably even if cross-origin postMessage is delayed
+    activeWatcher = watchSession(sessionId, {
+      onSuccess: function (sessionData) {
+        deliverTerminal('confirmed', sessionData);
+      },
+      onRejected: function (sessionData) {
+        deliverTerminal('rejected', sessionData);
+      }
+    });
+
+    return {
+      close: function () {
+        closeModal(sessionId);
+      },
+      sessionId: sessionId
+    };
   }
 
   /**
@@ -328,18 +440,6 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
         opts.onError(err);
       }
       throw err;
-    });
-  }
-
-  function getSessionStatus(sessionId) {
-    if (!isValidSessionId(sessionId)) {
-      return Promise.reject(new Error('Invalid sessionId'));
-    }
-    return fetch(GATEWAY_ORIGIN + '/api/v1/sessions/' + encodeURIComponent(sessionId), {
-      cache: 'no-store'
-    }).then(function (res) {
-      if (!res.ok) throw new Error('Unable to fetch session status');
-      return res.json();
     });
   }
 
@@ -417,6 +517,8 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
       if (trigger.getAttribute('data-aegispay-loading') === '1') return;
       trigger.setAttribute('data-aegispay-loading', '1');
 
+      var autoCloseAttr = String(trigger.getAttribute('data-aegispay-auto-close') || '').toLowerCase();
+
       pay({
         amount: amount,
         currency: trigger.getAttribute('data-aegispay-currency') || 'INR',
@@ -428,7 +530,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
         customerName: trigger.getAttribute('data-aegispay-customer-name') || '',
         customerEmail: trigger.getAttribute('data-aegispay-customer-email') || '',
         returnUrl: trigger.getAttribute('data-aegispay-return-url') || '',
-        autoClose: trigger.getAttribute('data-aegispay-auto-close') === '1',
+        autoClose: autoCloseAttr === '1' || autoCloseAttr === 'true',
         onSuccess: function (receipt) {
           trigger.dispatchEvent(new CustomEvent('aegispay:success', { bubbles: true, detail: receipt }));
         },
@@ -451,13 +553,15 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
   bindDeclarativeButtons();
 
   global.AegisPay = {
-    version: '2.1.0',
+    version: '2.2.0',
     origin: GATEWAY_ORIGIN,
     pay: pay,
     createPublicSession: createPublicSession,
     openCheckout: openCheckout,
     closeCheckout: closeModal,
     getSessionStatus: getSessionStatus,
+    getReceipt: getReceipt,
+    verifyReceipt: verifyReceipt,
     watchSession: watchSession,
     renderPayButton: renderPayButton
   };

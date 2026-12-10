@@ -320,10 +320,13 @@ export function ZeroKeyIntegrationSection({
       }${safeReturn ? `\n      returnUrl: '${escapeJs(safeReturn)}',` : ''}
       autoClose: true,
       autoCloseDelayMs: 2200,
-      onSuccess: (receipt) => {
-        // Fires automatically in real time as soon as bank credit alert or merchant confirms
-        // Safe to clear cart & show confirmation screen (verify on your server for high-value fulfillment)
-        console.log('Order paid & verified:', receipt.orderId, receipt.utr, receipt.verifiedBy);
+      onSuccess: async (receipt) => {
+        // Fires strictly once in real time via SSE/postMessage when confirmed
+        // Optional zero-key gateway confirmation proof check before fulfilling the order:
+        const proof = await window.AegisPay.verifyReceipt(receipt.sessionId, receipt.confirmationProof);
+        if (proof.valid) {
+          console.log('Gateway confirmed!', receipt.receiptId, receipt.confirmationId, receipt.utr);
+        }
       },
       onRejected: (receipt) => {
         console.warn('Payment rejected for order:', receipt.orderId);
@@ -795,12 +798,26 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
                     </dd>
                   </div>
                   {workbenchSession.status === 'CONFIRMED' && (
-                    <div className="py-1.5 flex justify-between gap-3">
-                      <dt className="text-slate-500">Verification Source</dt>
-                      <dd className="font-medium text-emerald-700">
-                        {formatVerificationBadge(workbenchSession.verifiedBy)}
-                      </dd>
-                    </div>
+                    <>
+                      <div className="py-1.5 flex justify-between gap-3">
+                        <dt className="text-slate-500">Receipt Number</dt>
+                        <dd className="font-mono font-semibold text-slate-900">
+                          {workbenchSession.receiptId || 'Issued'}
+                        </dd>
+                      </div>
+                      <div className="py-1.5 flex justify-between gap-3">
+                        <dt className="text-slate-500">Gateway Confirmation</dt>
+                        <dd className="font-mono font-semibold text-emerald-700">
+                          {workbenchSession.confirmationId || 'Confirmed'}
+                        </dd>
+                      </div>
+                      <div className="py-1.5 flex justify-between gap-3">
+                        <dt className="text-slate-500">Verification Source</dt>
+                        <dd className="font-medium text-emerald-700">
+                          {formatVerificationBadge(workbenchSession.verifiedBy)}
+                        </dd>
+                      </div>
+                    </>
                   )}
                   <div className="py-1.5 flex justify-between gap-3 items-center">
                     <dt className="text-slate-500">Sample Test UTR</dt>

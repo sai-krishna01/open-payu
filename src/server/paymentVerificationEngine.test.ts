@@ -243,5 +243,60 @@ test('PaymentVerificationStore respects server-side autoCaptureOnUtr sandbox tog
   assert.equal(res.autoConfirmed, true);
   assert.equal(res.session?.status, 'CONFIRMED');
   assert.equal(res.session?.verifiedBy, 'SANDBOX_AUTO_CAPTURE');
+  assert.ok(res.session?.receiptId.startsWith('RCPT-'));
+  assert.ok(res.session?.confirmationId.startsWith('CNF_'));
 });
+
+test('PaymentVerificationStore prevents crossing between PENDING_VERIFICATION and OPEN same-amount sessions and scopes by merchantVpa', () => {
+  const store = new PaymentVerificationStore(null);
+
+  // Buyer A submits a UTR (PENDING_VERIFICATION) for ₹750
+  const sPending = store.createSession({
+    orderId: 'ORD_CROSS_A',
+    amount: 750,
+    currency: 'INR',
+    description: 'Order A',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+  });
+  store.submitCustomerUtr(sPending.id, { utr: '434210001001', rail: 'UPI' });
+
+  // Buyer B has an OPEN session for the same ₹750
+  const sOpen = store.createSession({
+    orderId: 'ORD_CROSS_B',
+    amount: 750,
+    currency: 'INR',
+    description: 'Order B',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+  });
+
+  // Unrelated UTR for ₹750 arrives without an orderId -> must NOT cross-confirm sOpen!
+  const crossAttempt = store.ingestBankAlert({
+    rawText: 'Rs. 750.00 credited to a/c XX2041 via UPI Ref No 434290009009',
+    allowedMerchantVpa: 'host@okaxis',
+  });
+  assert.equal(crossAttempt.ok, true);
+  assert.equal(crossAttempt.confirmedSession, null);
+  assert.equal(store.getSession(sPending.id)?.status, 'PENDING_VERIFICATION');
+  assert.equal(store.getSession(sOpen.id)?.status, 'OPEN');
+
+  // Third-party merchant VPA session must NOT be auto-confirmed by host merchant's bank alert via amount match
+  const sThirdParty = store.createSession({
+    orderId: 'ORD_OTHER_VPA',
+    amount: 999,
+    currency: 'INR',
+    description: 'External Merchant Order',
+    merchantName: 'OtherShop',
+    merchantVpa: 'othershop@okicici',
+  });
+  const hostBankSms = store.ingestBankAlert({
+    rawText: 'Rs. 999.00 credited to a/c XX2041 via UPI Ref No 434280008008',
+    allowedMerchantVpa: 'host@okaxis',
+  });
+  assert.equal(hostBankSms.ok, true);
+  assert.equal(hostBankSms.confirmedSession, null);
+  assert.equal(store.getSession(sThirdParty.id)?.status, 'OPEN');
+});
+
 

@@ -13,9 +13,11 @@ import {
 } from './src/server/authGuard';
 import {
   create3dsChallenge,
+  signReceiptConfirmationProof,
   signWebhookPayload,
   tokenizeCardServerSide,
   verify3dsChallenge,
+  verifyReceiptConfirmationProof,
   verifyWebhookSignature,
 } from './src/server/cryptoEngine';
 import { buildEmbedSdkScript } from './src/server/embedSdk';
@@ -118,6 +120,23 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
     }
   }
 
+  const gatewayConfirmed = session.status === 'CONFIRMED' && Boolean(session.receiptId);
+  const confirmationProof = gatewayConfirmed
+    ? signReceiptConfirmationProof(
+        {
+          sessionId: session.id,
+          receiptId: session.receiptId,
+          confirmationId: session.confirmationId,
+          orderId: session.orderId,
+          amount: session.amount,
+          currency: session.currency,
+          utr: session.submittedUtr,
+          verifiedAt: session.verifiedAt,
+        },
+        WEBHOOK_SIGNING_SECRET
+      )
+    : '';
+
   return {
     id: session.id,
     orderId: session.orderId,
@@ -140,6 +159,12 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
     submittedRail: session.submittedRail,
     verifiedBy: session.verifiedBy,
     verifiedAt: session.verifiedAt,
+    receiptId: session.receiptId,
+    confirmationId: session.confirmationId,
+    gatewayConfirmed,
+    confirmationProof,
+    webhookDeliveryStatus: session.webhookDeliveryStatus,
+    webhookHttpCode: session.webhookHttpCode,
     createdAt: session.createdAt,
     expiresAt: session.expiresAt,
     checkoutUrl: `${origin}/?session=${encodeURIComponent(session.id)}`,
@@ -164,6 +189,8 @@ async function dispatchRealSignedWebhook(
     event: eventName,
     timestamp: timestampSec,
     sessionId: session.id,
+    receiptId: session.receiptId,
+    confirmationId: session.confirmationId,
     orderId: session.orderId,
     amount: session.amount,
     currency: session.currency,
@@ -383,6 +410,18 @@ async function startServer() {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
   });
+  app.options('/api/v1/sessions/:sessionId/events', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+  app.options('/api/v1/sessions/:sessionId/receipt', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+  app.options('/api/v1/receipts/verify', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
 
   // ZERO-API-KEY Public Checkout Creation:
   // Allows ANY website, static HTML page, React/Vue app, or mobile WebView to start a real
@@ -496,6 +535,114 @@ async function startServer() {
     }
     const payload = await buildPublicSessionPayload(session, getRequestOrigin(req));
     res.json(payload);
+  });
+
+  // Official verified payment receipt & tamper-proof gateway confirmation (zero API keys needed)
+  app.get('/api/v1/sessions/:sessionId/receipt', (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const session = verificationStore.getSession(String(req.params.sessionId || ''));
+    if (!session) {
+      res.status(404).json({ error: 'Payment session not found.' });
+      return;
+    }
+    if (session.status !== 'CONFIRMED') {
+      res.status(409).json({
+        error: 'Official receipt is only available after payment confirmation.',
+        status: session.status,
+      });
+      return;
+    }
+
+    const confirmationProof = signReceiptConfirmationProof(
+      {
+        sessionId: session.id,
+        receiptId: session.receiptId,
+        confirmationId: session.confirmationId,
+        orderId: session.orderId,
+        amount: session.amount,
+        currency: session.currency,
+        utr: session.submittedUtr,
+        verifiedAt: session.verifiedAt,
+      },
+      WEBHOOK_SIGNING_SECRET
+    );
+
+    res.json({
+      receiptId: session.receiptId,
+      confirmationId: session.confirmationId,
+      sessionId: session.id,
+      orderId: session.orderId,
+      amount: session.amount,
+      currency: session.currency,
+      description: session.description,
+      merchantName: session.merchantName,
+      merchantVpa: session.merchantVpa,
+      merchantSupportEmail: session.merchantSupportEmail,
+      customerName: session.customerName,
+      customerEmail: session.customerEmail,
+      utr: session.submittedUtr,
+      rail: session.submittedRail || 'UPI',
+      status: session.status,
+      verifiedBy: session.verifiedBy,
+      verifiedAt: session.verifiedAt,
+      gatewayConfirmed: true,
+      webhookDeliveryStatus: session.webhookDeliveryStatus,
+      confirmationProof,
+    });
+  });
+
+  // Zero-key public gateway confirmation verifier: lets any website/app verify a receipt proof directly
+  app.post('/api/v1/receipts/verify', (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const body = req.body ?? {};
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const proof = typeof body.confirmationProof === 'string' ? body.confirmationProof.trim() : '';
+
+    if (!sessionId || !proof) {
+      res.status(400).json({ valid: false, error: 'sessionId and confirmationProof are required.' });
+      return;
+    }
+
+    const session = verificationStore.getSession(sessionId);
+    if (!session || session.status !== 'CONFIRMED') {
+      res.json({ valid: false, status: session?.status || 'NOT_FOUND' });
+      return;
+    }
+
+    const valid = verifyReceiptConfirmationProof(
+      {
+        sessionId: session.id,
+        receiptId: session.receiptId,
+        confirmationId: session.confirmationId,
+        orderId: session.orderId,
+        amount: session.amount,
+        currency: session.currency,
+        utr: session.submittedUtr,
+        verifiedAt: session.verifiedAt,
+      },
+      proof,
+      WEBHOOK_SIGNING_SECRET
+    );
+
+    if (!valid) {
+      res.json({ valid: false, status: session.status });
+      return;
+    }
+
+    res.json({
+      valid: true,
+      gatewayConfirmed: true,
+      status: session.status,
+      receiptId: session.receiptId,
+      confirmationId: session.confirmationId,
+      sessionId: session.id,
+      orderId: session.orderId,
+      amount: session.amount,
+      currency: session.currency,
+      utr: session.submittedUtr,
+      verifiedBy: session.verifiedBy,
+      verifiedAt: session.verifiedAt,
+    });
   });
 
   // Real-time Server-Sent Events (SSE) stream so checkout pages & apps auto-complete immediately on verification
@@ -615,6 +762,7 @@ async function startServer() {
       utr: typeof body.utr === 'string' ? body.utr : undefined,
       orderId: typeof body.orderId === 'string' ? body.orderId : undefined,
       senderHint: typeof body.sender === 'string' ? body.sender : undefined,
+      allowedMerchantVpa: merchantProfileStore.getProfile().merchantVpa,
     });
 
     if (!result.ok || !result.alert) {

@@ -33,6 +33,58 @@ export function verifyWebhookSignature(
   return crypto.timingSafeEqual(a, b);
 }
 
+export interface ReceiptProofFields {
+  sessionId: string;
+  receiptId: string;
+  confirmationId: string;
+  orderId: string;
+  amount: number;
+  currency: string;
+  utr: string;
+  verifiedAt: string;
+}
+
+function canonicalReceiptString(fields: ReceiptProofFields): string {
+  return [
+    'aegispay-receipt-v1',
+    fields.sessionId,
+    fields.receiptId,
+    fields.confirmationId,
+    fields.orderId,
+    Math.round(Number(fields.amount) * 100),
+    fields.currency,
+    fields.utr,
+    fields.verifiedAt,
+  ].join('|');
+}
+
+/**
+ * Produces an opaque, tamper-proof HMAC-SHA256 gateway confirmation digest for a confirmed receipt.
+ * Safe to share publicly with buyers and websites — reveals zero secret material.
+ */
+export function signReceiptConfirmationProof(fields: ReceiptProofFields, secret: string): string {
+  const digest = crypto
+    .createHmac('sha256', secret)
+    .update(canonicalReceiptString(fields))
+    .digest('hex');
+  return `apv1_${digest}`;
+}
+
+export function verifyReceiptConfirmationProof(
+  fields: ReceiptProofFields,
+  providedProof: string,
+  secret: string
+): boolean {
+  if (!providedProof || !providedProof.startsWith('apv1_')) {
+    return false;
+  }
+  const expected = signReceiptConfirmationProof(fields, secret);
+  const a = Buffer.from(providedProof, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 
 export interface TokenizedCardResult {
   tokenId: string;

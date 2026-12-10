@@ -44,6 +44,8 @@ export interface ServerCheckoutSession {
   payerVpa: string;
   verifiedBy: VerificationSource;
   verifiedAt: string;
+  receiptId: string;
+  confirmationId: string;
   matchedAlertId: string;
   webhookDeliveryStatus: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
   webhookHttpCode: number;
@@ -243,9 +245,17 @@ export class PaymentVerificationStore {
       const parsed = JSON.parse(raw) as Partial<PersistedGatewayDb>;
       if (Array.isArray(parsed.sessions)) {
         for (const s of parsed.sessions) {
-          this.sessions.set(s.id, s);
-          if (s.submittedUtr && s.status !== 'REJECTED' && s.status !== 'EXPIRED') {
-            this.usedUtrs.set(s.submittedUtr.toUpperCase(), s.id);
+          const normalized: ServerCheckoutSession = {
+            ...s,
+            receiptId: s.receiptId || '',
+            confirmationId: s.confirmationId || '',
+          };
+          if (normalized.status === 'CONFIRMED') {
+            this.assignConfirmationIdentifiers(normalized);
+          }
+          this.sessions.set(normalized.id, normalized);
+          if (normalized.submittedUtr && normalized.status !== 'REJECTED' && normalized.status !== 'EXPIRED') {
+            this.usedUtrs.set(normalized.submittedUtr.toUpperCase(), normalized.id);
           }
         }
       }
@@ -295,13 +305,38 @@ export class PaymentVerificationStore {
     return true;
   }
 
+  private assignConfirmationIdentifiers(session: ServerCheckoutSession): void {
+    if (!session.receiptId) {
+      const hash = crypto
+        .createHash('sha256')
+        .update(`${session.id}|${session.orderId}|receipt`)
+        .digest('hex')
+        .slice(0, 10)
+        .toUpperCase();
+      session.receiptId = `RCPT-${hash}`;
+    }
+    if (!session.confirmationId) {
+      const hash = crypto
+        .createHash('sha256')
+        .update(`${session.id}|${session.orderId}|confirm`)
+        .digest('hex')
+        .slice(0, 12)
+        .toUpperCase();
+      session.confirmationId = `CNF_${hash}`;
+    }
+  }
+
   /**
-   * Attempts 3-tier automatic matching of an unmatched bank credit alert against active sessions:
+   * Attempts strict anti-crossing 3-tier automatic matching of an unmatched bank credit alert:
    * 1) Exact UTR + Exact Amount + Currency (highest priority)
-   * 2) Exact Order ID hint + Exact Amount + Currency (works even if customer did not type UTR)
-   * 3) Single unambiguous active session matching Exact Amount + Currency (never guesses when 2+ sessions share the same amount)
+   * 2) Unique active Order ID hint + Exact Amount + Currency (even if buyer did not type UTR)
+   * 3) Single unambiguous active session (across BOTH OPEN & PENDING_VERIFICATION) matching
+   *    Exact Amount + Currency (+ merchant VPA scope when provided) — never guesses or crosses sessions.
    */
-  private matchAlertToSession(alert: BankCreditAlert): ServerCheckoutSession | null {
+  private matchAlertToSession(
+    alert: BankCreditAlert,
+    allowedMerchantVpa?: string
+  ): ServerCheckoutSession | null {
     if (alert.matchedSessionId) {
       return this.sessions.get(alert.matchedSessionId) || null;
     }
@@ -312,22 +347,30 @@ export class PaymentVerificationStore {
     if (activeSessions.length === 0) return null;
 
     const nowIso = new Date().toISOString();
+    const vpaScope = (allowedMerchantVpa || '').trim().toLowerCase();
 
     const applyMatch = (
       session: ServerCheckoutSession,
       source: 'BANK_ALERT_MATCH' | 'BANK_ALERT_ORDER_MATCH' | 'BANK_ALERT_AMOUNT_MATCH'
-    ): ServerCheckoutSession => {
-      // Prevent UTR replay across different sessions
+    ): ServerCheckoutSession | null => {
+      // Prevent UTR replay or cross-session theft
       const existingOwner = this.usedUtrs.get(alert.utr);
       if (existingOwner && existingOwner !== session.id) {
-        return session;
+        return null;
+      }
+      if (
+        session.submittedUtr &&
+        session.submittedUtr.toUpperCase() !== alert.utr.toUpperCase()
+      ) {
+        return null;
       }
       session.submittedUtr = session.submittedUtr || alert.utr;
       session.submittedRail = session.submittedRail || 'UPI';
       session.status = 'CONFIRMED';
       session.verifiedBy = source;
-      session.verifiedAt = nowIso;
+      session.verifiedAt = session.verifiedAt || nowIso;
       session.matchedAlertId = alert.id;
+      this.assignConfirmationIdentifiers(session);
       session.updatedAt = nowIso;
       this.usedUtrs.set(alert.utr, session.id);
       if (session.submittedUtr) {
@@ -355,30 +398,35 @@ export class PaymentVerificationStore {
       return null;
     }
 
-    // Tier 2: Order ID hint + exact amount + currency (even if buyer hasn't entered UTR yet)
+    // Tier 2: Unique Order ID hint + exact amount + currency (even if buyer hasn't entered UTR yet)
     if (alert.orderIdHint) {
-      const orderMatch = activeSessions.find(
+      const orderMatches = activeSessions.filter(
         (s) =>
           s.orderId.toUpperCase() === alert.orderIdHint.toUpperCase() &&
           s.currency === alert.currency &&
           isAmountMatch(s.amount, alert.amount) &&
           (!s.submittedUtr || s.submittedUtr.toUpperCase() === alert.utr)
       );
-      if (orderMatch) {
-        return applyMatch(orderMatch, 'BANK_ALERT_ORDER_MATCH');
+      if (orderMatches.length === 1) {
+        return applyMatch(orderMatches[0], 'BANK_ALERT_ORDER_MATCH');
+      }
+      // If multiple active sessions share the exact same orderId, refuse to guess to prevent crossing
+      if (orderMatches.length > 1) {
+        return null;
       }
     }
 
-    // Tier 3: Unambiguous exact amount + currency match across OPEN / UTR-less sessions
-    // Only auto-completes when there is EXACTLY ONE candidate session so two buyers can never collide
-    const amountCandidates = activeSessions.filter(
+    // Tier 3: Unambiguous exact amount + currency match scoped to merchant's own VPA.
+    // Must check ALL active sessions (OPEN and PENDING_VERIFICATION) sharing this amount so a
+    // pending buyer's bank credit can NEVER cross-confirm a different OPEN buyer's session.
+    const sameAmountPool = activeSessions.filter(
       (s) =>
         s.currency === alert.currency &&
         isAmountMatch(s.amount, alert.amount) &&
-        !s.submittedUtr
+        (!vpaScope || !s.merchantVpa || s.merchantVpa.trim().toLowerCase() === vpaScope)
     );
-    if (amountCandidates.length === 1) {
-      return applyMatch(amountCandidates[0], 'BANK_ALERT_AMOUNT_MATCH');
+    if (sameAmountPool.length === 1 && !sameAmountPool[0].submittedUtr) {
+      return applyMatch(sameAmountPool[0], 'BANK_ALERT_AMOUNT_MATCH');
     }
 
     return null;
@@ -440,6 +488,8 @@ export class PaymentVerificationStore {
       payerVpa: '',
       verifiedBy: 'NONE',
       verifiedAt: '',
+      receiptId: '',
+      confirmationId: '',
       matchedAlertId: '',
       webhookDeliveryStatus: 'NONE',
       webhookHttpCode: 0,
@@ -542,14 +592,16 @@ export class PaymentVerificationStore {
     this.usedUtrs.set(cleanUtr, session.id);
 
     // 1. Check if a verified bank credit alert already arrived with matching UTR OR Order ID + exact amount
-    const matchingAlert = Array.from(this.bankAlerts.values()).find(
-      (a) =>
-        !a.matchedSessionId &&
-        a.currency === session.currency &&
-        isAmountMatch(session.amount, a.amount) &&
-        (a.utr === cleanUtr ||
-          (Boolean(a.orderIdHint) && a.orderIdHint.toUpperCase() === session.orderId.toUpperCase()))
-    );
+    const matchingAlert = Array.from(this.bankAlerts.values()).find((a) => {
+      if (a.matchedSessionId) return false;
+      if (a.currency !== session.currency || !isAmountMatch(session.amount, a.amount)) return false;
+      const alertUtrOwner = this.usedUtrs.get(a.utr);
+      if (alertUtrOwner && alertUtrOwner !== session.id) return false;
+      return (
+        a.utr === cleanUtr ||
+        (Boolean(a.orderIdHint) && a.orderIdHint.toUpperCase() === session.orderId.toUpperCase())
+      );
+    });
 
     let autoConfirmed = false;
     if (matchingAlert) {
@@ -558,13 +610,16 @@ export class PaymentVerificationStore {
         matchingAlert.utr === cleanUtr ? 'BANK_ALERT_MATCH' : 'BANK_ALERT_ORDER_MATCH';
       session.verifiedAt = nowIso;
       session.matchedAlertId = matchingAlert.id;
+      this.assignConfirmationIdentifiers(session);
       matchingAlert.matchedSessionId = session.id;
+      this.usedUtrs.set(matchingAlert.utr, session.id);
       autoConfirmed = true;
     } else if (session.autoCaptureOnUtr) {
       // Explicit merchant sandbox auto-capture mode
       session.status = 'CONFIRMED';
       session.verifiedBy = 'SANDBOX_AUTO_CAPTURE';
       session.verifiedAt = nowIso;
+      this.assignConfirmationIdentifiers(session);
       autoConfirmed = true;
     } else {
       session.status = 'PENDING_VERIFICATION';
@@ -588,6 +643,7 @@ export class PaymentVerificationStore {
     utr?: string;
     orderId?: string;
     senderHint?: string;
+    allowedMerchantVpa?: string;
   }): {
     ok: boolean;
     statusCode: number;
@@ -633,7 +689,7 @@ export class PaymentVerificationStore {
         if (parsed.orderIdHint && !existingAlert.orderIdHint) {
           existingAlert.orderIdHint = parsed.orderIdHint;
         }
-        const newlyMatched = this.matchAlertToSession(existingAlert);
+        const newlyMatched = this.matchAlertToSession(existingAlert, input.allowedMerchantVpa);
         if (newlyMatched) {
           this.saveToDisk();
           this.notifySession(newlyMatched);
@@ -666,7 +722,7 @@ export class PaymentVerificationStore {
       receivedAt: nowIso,
     };
 
-    const confirmedSession = this.matchAlertToSession(alert);
+    const confirmedSession = this.matchAlertToSession(alert, input.allowedMerchantVpa);
 
     this.bankAlerts.set(alert.id, alert);
     this.saveToDisk();
@@ -706,6 +762,7 @@ export class PaymentVerificationStore {
     session.status = 'CONFIRMED';
     session.verifiedBy = 'MERCHANT_MANUAL';
     session.verifiedAt = nowIso;
+    this.assignConfirmationIdentifiers(session);
     session.updatedAt = nowIso;
     this.saveToDisk();
     this.notifySession(session);
@@ -743,5 +800,6 @@ export class PaymentVerificationStore {
     session.webhookHttpCode = httpCode;
     session.updatedAt = new Date().toISOString();
     this.saveToDisk();
+    this.notifySession(session);
   }
 }

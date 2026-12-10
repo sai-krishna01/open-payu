@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Building2,
@@ -6,20 +6,32 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Lock,
+  Printer,
   QrCode,
   RefreshCw,
+  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import type { LiveServerSessionSummary } from '../lib/consoleApi';
 import { formatCurrency, validateUtr } from '../lib/paymentEngine';
+import { downloadPaymentReceipt } from '../lib/receiptExport';
 
 interface LiveSessionCheckoutViewProps {
   sessionId: string;
   embedded?: boolean;
   onExitToConsole?: () => void;
 }
+
+const STATUS_RANK: Record<LiveServerSessionSummary['status'], number> = {
+  OPEN: 1,
+  PENDING_VERIFICATION: 2,
+  CONFIRMED: 3,
+  REJECTED: 3,
+  EXPIRED: 3,
+};
 
 function buildReturnUrlWithReceipt(baseUrl: string, session: LiveServerSessionSummary): string {
   try {
@@ -28,6 +40,12 @@ function buildReturnUrlWithReceipt(baseUrl: string, session: LiveServerSessionSu
     parsed.searchParams.set('aegispay_status', 'confirmed');
     parsed.searchParams.set('orderId', session.orderId);
     parsed.searchParams.set('sessionId', session.id);
+    if (session.receiptId) {
+      parsed.searchParams.set('receiptId', session.receiptId);
+    }
+    if (session.confirmationId) {
+      parsed.searchParams.set('confirmationId', session.confirmationId);
+    }
     if (session.submittedUtr) {
       parsed.searchParams.set('utr', session.submittedUtr);
     }
@@ -54,6 +72,18 @@ function verificationSourceLabel(verifiedBy: LiveServerSessionSummary['verifiedB
   }
 }
 
+function formatTimestamp(iso?: string): string {
+  if (!iso) return 'Just now';
+  try {
+    return new Date(iso).toLocaleString('en-US', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+  } catch {
+    return iso;
+  }
+}
+
 export function LiveSessionCheckoutView({
   sessionId,
   embedded = false,
@@ -73,43 +103,98 @@ export function LiveSessionCheckoutView({
   const [copiedKey, setCopiedKey] = useState('');
   const [redirectCountdown, setRedirectCountdown] = useState<number | null>(null);
   const [redirectCancelled, setRedirectCancelled] = useState(false);
+  const [proofCheckState, setProofCheckState] = useState<'IDLE' | 'CHECKING' | 'VALID' | 'INVALID'>(
+    'IDLE'
+  );
 
-  const notifiedParentRef = useRef(false);
+  const activeSessionIdRef = useRef(sessionId);
+  const notifiedSessionIdRef = useRef('');
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
-  async function fetchSession(silent = false) {
-    if (!silent) setLoading(true);
-    try {
-      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
-        cache: 'no-store',
-      });
-      const data = (await res.json()) as LiveServerSessionSummary & { error?: string };
-      if (!res.ok) {
-        if (!silent) setLoadError(data.error || 'Payment session not found.');
-        return;
+  // Monotonic, session-scoped state updater: prevents stale polls or other sessions from crossing or regressing state
+  const applySessionUpdate = useCallback((incoming: LiveServerSessionSummary) => {
+    if (!incoming || incoming.id !== activeSessionIdRef.current) return;
+    setSession((prev) => {
+      if (!prev || prev.id !== incoming.id) return incoming;
+      const prevRank = STATUS_RANK[prev.status] || 0;
+      const nextRank = STATUS_RANK[incoming.status] || 0;
+      if (nextRank < prevRank) {
+        return prev;
       }
-      setSession(data);
-      setLoadError('');
-      setCustomerName((prev) => prev || data.customerName || '');
-      setCustomerEmail((prev) => prev || data.customerEmail || '');
-    } catch {
-      if (!silent) setLoadError('Unable to reach payment gateway server.');
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }
+      if (prevRank === 3 && prev.status !== incoming.status) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...incoming,
+        receiptId: incoming.receiptId || prev.receiptId,
+        confirmationId: incoming.confirmationId || prev.confirmationId,
+        confirmationProof: incoming.confirmationProof || prev.confirmationProof,
+        upiQrDataUrl: incoming.upiQrDataUrl || prev.upiQrDataUrl,
+      };
+    });
+  }, []);
 
-  // Reset state and load on sessionId change
+  const fetchSession = useCallback(
+    async (silent = false) => {
+      const targetId = activeSessionIdRef.current;
+      if (!silent) setLoading(true);
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+
+      try {
+        const res = await fetch(`/api/v1/sessions/${encodeURIComponent(targetId)}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        const data = (await res.json()) as LiveServerSessionSummary & { error?: string };
+        if (targetId !== activeSessionIdRef.current) return;
+        if (!res.ok) {
+          if (!silent) setLoadError(data.error || 'Payment session not found.');
+          return;
+        }
+        applySessionUpdate(data);
+        setLoadError('');
+        setCustomerName((prev) => prev || data.customerName || '');
+        setCustomerEmail((prev) => prev || data.customerEmail || '');
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        if (!silent && targetId === activeSessionIdRef.current) {
+          setLoadError('Unable to reach payment gateway server.');
+        }
+      } finally {
+        if (!silent && targetId === activeSessionIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [applySessionUpdate]
+  );
+
+  // Reset state cleanly whenever sessionId changes (prevents any cross-session residue)
   useEffect(() => {
-    notifiedParentRef.current = false;
+    activeSessionIdRef.current = sessionId;
+    notifiedSessionIdRef.current = '';
+    setSession(null);
+    setSubmitError('');
+    setUtrInput('');
     setRedirectCountdown(null);
     setRedirectCancelled(false);
+    setProofCheckState('IDLE');
     void fetchSession(false);
-  }, [sessionId]);
+
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, [sessionId, fetchSession]);
 
   // Real-time Server-Sent Events (SSE) + fallback polling for BOTH OPEN and PENDING_VERIFICATION
   // so payments auto-complete immediately whether or not the buyer typed a UTR
   useEffect(() => {
-    if (!session) return;
+    if (!session || session.id !== sessionId) return;
     if (session.status !== 'OPEN' && session.status !== 'PENDING_VERIFICATION') return;
 
     let eventSource: EventSource | null = null;
@@ -121,9 +206,7 @@ export function LiveSessionCheckoutView({
         eventSource.addEventListener('session', (event) => {
           try {
             const payload = JSON.parse((event as MessageEvent).data) as LiveServerSessionSummary;
-            if (payload && payload.id === sessionId) {
-              setSession(payload);
-            }
+            applySessionUpdate(payload);
           } catch {
             // Ignore malformed SSE frame
           }
@@ -152,13 +235,14 @@ export function LiveSessionCheckoutView({
       window.removeEventListener('focus', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
     };
-  }, [session?.status, sessionId]);
+  }, [session?.id, session?.status, sessionId, applySessionUpdate, fetchSession]);
 
-  // Notify host website iframe parent when embedded via /sdk/aegispay.js
+  // Notify host website iframe parent strictly ONCE per confirmed/rejected sessionId
   useEffect(() => {
-    if (!embedded || !session || notifiedParentRef.current) return;
+    if (!embedded || !session || session.id !== sessionId) return;
+    if (notifiedSessionIdRef.current === session.id) return;
     if (session.status === 'CONFIRMED' || session.status === 'REJECTED') {
-      notifiedParentRef.current = true;
+      notifiedSessionIdRef.current = session.id;
       try {
         window.parent.postMessage(
           {
@@ -166,6 +250,8 @@ export function LiveSessionCheckoutView({
             sessionId: session.id,
             receipt: {
               sessionId: session.id,
+              receiptId: session.receiptId || '',
+              confirmationId: session.confirmationId || '',
               orderId: session.orderId,
               amount: session.amount,
               currency: session.currency,
@@ -173,6 +259,8 @@ export function LiveSessionCheckoutView({
               utr: session.submittedUtr,
               verifiedBy: session.verifiedBy,
               verifiedAt: session.verifiedAt,
+              gatewayConfirmed: Boolean(session.gatewayConfirmed || session.status === 'CONFIRMED'),
+              confirmationProof: session.confirmationProof || '',
             },
           },
           '*'
@@ -181,7 +269,7 @@ export function LiveSessionCheckoutView({
         // Ignore cross-frame messaging errors
       }
     }
-  }, [embedded, session]);
+  }, [embedded, session, sessionId]);
 
   const safeReturnUrl =
     session?.returnUrl && session.status === 'CONFIRMED'
@@ -195,7 +283,7 @@ export function LiveSessionCheckoutView({
     if (embedded || !session || session.status !== 'CONFIRMED' || !safeReturnUrl || redirectCancelled) {
       return;
     }
-    setRedirectCountdown(3);
+    setRedirectCountdown(5);
     const interval = window.setInterval(() => {
       setRedirectCountdown((prev) => {
         if (prev === null) return null;
@@ -217,6 +305,48 @@ export function LiveSessionCheckoutView({
     window.setTimeout(() => setCopiedKey((prev) => (prev === key ? '' : prev)), 1800);
   }
 
+  async function handleVerifyGatewayProof() {
+    if (!session || !session.confirmationProof) return;
+    setProofCheckState('CHECKING');
+    try {
+      const res = await fetch('/api/v1/receipts/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: session.id,
+          confirmationProof: session.confirmationProof,
+        }),
+      });
+      const data = (await res.json()) as { valid?: boolean };
+      setProofCheckState(res.ok && data.valid ? 'VALID' : 'INVALID');
+    } catch {
+      setProofCheckState('INVALID');
+    }
+  }
+
+  function handleDownloadReceipt() {
+    if (!session || session.status !== 'CONFIRMED') return;
+    downloadPaymentReceipt({
+      receiptId: session.receiptId || `RCPT-${session.orderId}`,
+      confirmationId: session.confirmationId || `CNF_${session.id.slice(3, 13).toUpperCase()}`,
+      orderId: session.orderId,
+      sessionId: session.id,
+      amount: session.amount,
+      currency: session.currency,
+      description: session.description,
+      merchantName: session.merchantName,
+      merchantVpa: session.merchantVpa,
+      merchantSupportEmail: session.merchantSupportEmail,
+      customerName: session.customerName || customerName,
+      customerEmail: session.customerEmail || customerEmail,
+      methodLabel: session.submittedRail === 'BANK_TRANSFER' ? 'Direct Bank Transfer' : 'Direct UPI',
+      utr: session.submittedUtr || 'Confirmed',
+      verificationSource: verificationSourceLabel(session.verifiedBy),
+      confirmedAt: session.verifiedAt || new Date().toISOString(),
+      confirmationProof: session.confirmationProof,
+    });
+  }
+
   async function handleSubmitUtr(e: React.FormEvent) {
     e.preventDefault();
     setSubmitError('');
@@ -226,9 +356,10 @@ export function LiveSessionCheckoutView({
       return;
     }
 
+    const targetId = activeSessionIdRef.current;
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/submit-utr`, {
+      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(targetId)}/submit-utr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -240,15 +371,20 @@ export function LiveSessionCheckoutView({
         }),
       });
       const data = (await res.json()) as LiveServerSessionSummary & { error?: string };
+      if (targetId !== activeSessionIdRef.current) return;
       if (!res.ok) {
         setSubmitError(data.error || 'Could not submit payment reference.');
         return;
       }
-      setSession(data);
+      applySessionUpdate(data);
     } catch {
-      setSubmitError('Network error while verifying payment reference.');
+      if (targetId === activeSessionIdRef.current) {
+        setSubmitError('Network error while verifying payment reference.');
+      }
     } finally {
-      setSubmitting(false);
+      if (targetId === activeSessionIdRef.current) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -266,7 +402,7 @@ export function LiveSessionCheckoutView({
     >
       <div className={`w-full ${embedded ? '' : 'max-w-xl mx-auto space-y-5'}`}>
         {!embedded && (
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center justify-between gap-4 print:hidden">
             <div className="flex items-center gap-2 text-xs text-slate-500">
               <Lock className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
               <span>Verified Payment Session · {session?.merchantName || 'AegisPay'}</span>
@@ -316,15 +452,17 @@ export function LiveSessionCheckoutView({
               <div className="text-right">
                 <p className="text-xs font-mono text-white/95">{session.orderId}</p>
                 <p className="text-[11px] font-mono text-white/75 mt-1">
-                  Server-Verified Amount
+                  {session.status === 'CONFIRMED' && session.receiptId
+                    ? session.receiptId
+                    : 'Server-Verified Amount'}
                 </p>
               </div>
             </div>
 
             <div className="p-6">
-              {/* STATE 1: CONFIRMED */}
+              {/* STATE 1: OFFICIAL CONFIRMED RECEIPT & GATEWAY CONFIRMATION */}
               {session.status === 'CONFIRMED' ? (
-                <div className="space-y-6 py-2">
+                <div className="space-y-5 py-1">
                   <div className="flex items-start gap-3">
                     <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                     <div>
@@ -341,27 +479,94 @@ export function LiveSessionCheckoutView({
                     </div>
                   </div>
 
-                  <dl className="divide-y divide-slate-100 border-y border-slate-200 text-sm">
-                    <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-slate-500">Order Reference</dt>
-                      <dd className="font-mono text-xs text-slate-900">{session.orderId}</dd>
+                  {/* Official Payment Receipt & Gateway Confirmation Ledger */}
+                  <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                        <ShieldCheck className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+                        Official Payment Receipt &amp; Gateway Confirmation
+                      </span>
+                      <span className="text-[11px] font-mono font-semibold text-emerald-700">
+                        GATEWAY CONFIRMED
+                      </span>
                     </div>
-                    <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-slate-500">Bank UTR Reference</dt>
-                      <dd className="font-mono text-xs font-semibold text-slate-900">
-                        {session.submittedUtr || 'Confirmed'}
-                      </dd>
-                    </div>
-                    <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-slate-500">Verification Source</dt>
-                      <dd className="font-mono text-xs text-emerald-700 font-medium">
-                        {verificationSourceLabel(session.verifiedBy)}
-                      </dd>
-                    </div>
-                  </dl>
+
+                    <dl className="divide-y divide-slate-200/70 text-xs">
+                      <div className="py-2 flex justify-between gap-4 items-center">
+                        <dt className="text-slate-500">Receipt Number</dt>
+                        <dd className="flex items-center gap-1.5 font-mono font-semibold text-slate-900">
+                          <span>{session.receiptId || `RCPT-${session.orderId}`}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyWithFeedback('rcpt', session.receiptId || `RCPT-${session.orderId}`)
+                            }
+                            aria-label="Copy receipt number"
+                            className="p-1 bg-white border border-slate-200 rounded hover:bg-slate-50 print:hidden"
+                          >
+                            {copiedKey === 'rcpt' ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3 text-slate-600" />
+                            )}
+                          </button>
+                        </dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Gateway Confirmation ID</dt>
+                        <dd className="font-mono font-semibold text-slate-900">
+                          {session.confirmationId || 'Confirmed'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Order Reference</dt>
+                        <dd className="font-mono text-slate-900">{session.orderId}</dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Bank UTR Reference</dt>
+                        <dd className="font-mono font-semibold text-slate-900">
+                          {session.submittedUtr || 'Confirmed'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Verification Source</dt>
+                        <dd className="font-mono text-emerald-700 font-medium text-right">
+                          {verificationSourceLabel(session.verifiedBy)}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Confirmed At</dt>
+                        <dd className="font-mono text-slate-700 tabular-nums">
+                          {formatTimestamp(session.verifiedAt)}
+                        </dd>
+                      </div>
+                      {session.confirmationProof && (
+                        <div className="py-2 flex flex-wrap justify-between gap-2 items-center">
+                          <dt className="text-slate-500">Gateway Proof Digest</dt>
+                          <dd className="flex items-center gap-2 font-mono text-[11px] text-slate-700">
+                            <span>{session.confirmationProof.slice(0, 18)}...</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleVerifyGatewayProof()}
+                              disabled={proofCheckState === 'CHECKING'}
+                              className="px-2 py-0.5 text-[11px] font-sans font-medium bg-white border border-slate-200 rounded hover:bg-slate-100 print:hidden"
+                            >
+                              {proofCheckState === 'CHECKING'
+                                ? 'Checking...'
+                                : proofCheckState === 'VALID'
+                                  ? 'Verified Authentic'
+                                  : proofCheckState === 'INVALID'
+                                    ? 'Verification Failed'
+                                    : 'Verify Proof'}
+                            </button>
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  </div>
 
                   {!embedded && safeReturnUrl && redirectCountdown !== null && !redirectCancelled && (
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center justify-between gap-3 text-xs text-emerald-800">
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center justify-between gap-3 text-xs text-emerald-800 print:hidden">
                       <span>
                         Returning to {session.merchantName} in{' '}
                         <strong className="font-mono">{redirectCountdown}s</strong>...
@@ -376,12 +581,28 @@ export function LiveSessionCheckoutView({
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 print:hidden">
+                    <button
+                      type="button"
+                      onClick={handleDownloadReceipt}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      Download Receipt
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                      Print Receipt
+                    </button>
                     {safeReturnUrl && (
                       <a
                         href={safeReturnUrl}
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-lg whitespace-nowrap"
                         style={{ backgroundColor: session.accentColor || '#1D4ED8' }}
                       >
                         Return to {session.merchantName}
@@ -397,7 +618,7 @@ export function LiveSessionCheckoutView({
                             '*'
                           )
                         }
-                        className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+                        className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
                       >
                         Done
                       </button>

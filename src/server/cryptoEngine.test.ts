@@ -3,9 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   create3dsChallenge,
+  signReceiptConfirmationProof,
   signWebhookPayload,
   tokenizeCardServerSide,
   verify3dsChallenge,
+  verifyReceiptConfirmationProof,
   verifyWebhookSignature,
 } from './cryptoEngine';
 
@@ -19,6 +21,33 @@ test('signWebhookPayload and verifyWebhookSignature use valid HMAC-SHA256', () =
   assert.equal(verifyWebhookSignature(payload, ts, sig, signingValue), true);
   assert.equal(verifyWebhookSignature(payload, ts + 1, sig, signingValue), false);
   assert.equal(verifyWebhookSignature(payload, ts, 'sha256=deadbeef', signingValue), false);
+});
+
+test('signReceiptConfirmationProof and verifyReceiptConfirmationProof reject tampering and reveal no secrets', () => {
+  const secretValue = crypto.randomBytes(24).toString('hex');
+  const fields = {
+    sessionId: 'cs_test1234567890ab',
+    receiptId: 'RCPT-ABCDEF1234',
+    confirmationId: 'CNF_1234567890AB',
+    orderId: 'ORD_RECEIPT_1',
+    amount: 499,
+    currency: 'INR',
+    utr: '434211223344',
+    verifiedAt: '2026-12-10T00:00:00.000Z',
+  };
+  const proof = signReceiptConfirmationProof(fields, secretValue);
+  assert.ok(proof.startsWith('apv1_'));
+  assert.equal(proof.includes(secretValue), false);
+  assert.equal(verifyReceiptConfirmationProof(fields, proof, secretValue), true);
+  assert.equal(
+    verifyReceiptConfirmationProof({ ...fields, amount: 500 }, proof, secretValue),
+    false
+  );
+  assert.equal(
+    verifyReceiptConfirmationProof({ ...fields, orderId: 'ORD_OTHER' }, proof, secretValue),
+    false
+  );
+  assert.equal(verifyReceiptConfirmationProof(fields, 'apv1_tampered', secretValue), false);
 });
 
 test('tokenizeCardServerSide masks PAN, omits raw digits, and validates card fields', () => {

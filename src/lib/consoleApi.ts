@@ -36,6 +36,10 @@ export interface LiveServerSessionSummary {
     | 'MERCHANT_MANUAL'
     | 'SANDBOX_AUTO_CAPTURE';
   verifiedAt: string;
+  receiptId?: string;
+  confirmationId?: string;
+  gatewayConfirmed?: boolean;
+  confirmationProof?: string;
   webhookDeliveryStatus?: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
   webhookHttpCode?: number;
   createdAt: string;
@@ -43,6 +47,29 @@ export interface LiveServerSessionSummary {
   checkoutUrl?: string;
   upiUri?: string;
   upiQrDataUrl?: string;
+}
+
+export interface GatewayPaymentReceipt {
+  receiptId: string;
+  confirmationId: string;
+  sessionId: string;
+  orderId: string;
+  amount: number;
+  currency: Currency;
+  description: string;
+  merchantName: string;
+  merchantVpa: string;
+  merchantSupportEmail: string;
+  customerName: string;
+  customerEmail: string;
+  utr: string;
+  rail: string;
+  status: 'CONFIRMED';
+  verifiedBy: LiveServerSessionSummary['verifiedBy'];
+  verifiedAt: string;
+  gatewayConfirmed: boolean;
+  webhookDeliveryStatus?: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
+  confirmationProof: string;
 }
 
 export interface LiveBankAlertSummary {

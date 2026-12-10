@@ -7,7 +7,9 @@ import {
   Clock,
   Copy,
   CreditCard,
+  Download,
   Lock,
+  Printer,
   QrCode,
   RefreshCw,
   ShieldAlert,
@@ -15,7 +17,8 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
-import { merchantApiFetch } from '../lib/consoleApi';
+import { merchantApiFetch, type LiveServerSessionSummary } from '../lib/consoleApi';
+import { downloadPaymentReceipt } from '../lib/receiptExport';
 import {
   detectCardNetwork,
   extractBin,
@@ -183,6 +186,12 @@ export function HostedCheckoutView({
   const [otpInput, setOtpInput] = useState('');
   const [otpError, setOtpError] = useState('');
   const [completedTx, setCompletedTx] = useState<TransactionRecord | null>(null);
+  const [receiptMeta, setReceiptMeta] = useState<{
+    receiptId: string;
+    confirmationId: string;
+    confirmationProof: string;
+    verifiedBy: string;
+  } | null>(null);
   const [simulatingBankSms, setSimulatingBankSms] = useState(false);
   const [bankSmsNotice, setBankSmsNotice] = useState('');
 
@@ -202,51 +211,90 @@ export function HostedCheckoutView({
     return () => window.clearInterval(id);
   }, [completedTx]);
 
-  // Live auto-polling when a server-verified UPI / Bank Transfer receipt is awaiting confirmation
+  // Live real-time SSE + fallback polling when a server-verified UPI / Bank Transfer receipt is awaiting confirmation
   useEffect(() => {
     if (!completedTx || completedTx.status !== 'INITIATED' || !completedTx.id.startsWith('cs_')) {
       return;
     }
     const sessionId = completedTx.id;
+    let active = true;
+
+    const handleSessionPayload = (data: Partial<LiveServerSessionSummary>) => {
+      if (!active || (data.id && data.id !== sessionId)) return;
+      if (data.status === 'CONFIRMED') {
+        setCompletedTx((prev) =>
+          prev && prev.id === sessionId
+            ? {
+                ...prev,
+                status: 'CAPTURED',
+                utr: data.submittedUtr || prev.utr,
+                webhookStatus: 'DELIVERED',
+                updatedAt: data.verifiedAt || new Date().toISOString(),
+              }
+            : prev
+        );
+        setReceiptMeta({
+          receiptId: data.receiptId || `RCPT-${sessionId.slice(3, 11).toUpperCase()}`,
+          confirmationId: data.confirmationId || `CNF_${sessionId.slice(3, 13).toUpperCase()}`,
+          confirmationProof: data.confirmationProof || '',
+          verifiedBy: data.verifiedBy || 'BANK_ALERT_MATCH',
+        });
+        setBankSmsNotice(
+          data.verifiedBy === 'BANK_ALERT_MATCH' ||
+            data.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
+            data.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
+            ? 'Confirmed automatically via matching Bank Credit Alert!'
+            : data.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+              ? 'Confirmed automatically in Sandbox Auto-Capture mode.'
+              : 'Confirmed by merchant bank verification.'
+        );
+        onServerSessionsChanged?.();
+      } else if (data.status === 'REJECTED') {
+        setCompletedTx((prev) =>
+          prev && prev.id === sessionId
+            ? { ...prev, status: 'FAILED', updatedAt: new Date().toISOString() }
+            : prev
+        );
+        onServerSessionsChanged?.();
+      }
+    };
+
+    let eventSource: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof window.EventSource === 'function') {
+      try {
+        eventSource = new window.EventSource(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`
+        );
+        eventSource.addEventListener('session', (evt) => {
+          try {
+            handleSessionPayload(JSON.parse((evt as MessageEvent).data) as LiveServerSessionSummary);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        eventSource = null;
+      }
+    }
+
     const id = window.setInterval(async () => {
       try {
-        const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+        const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+          cache: 'no-store',
+        });
         if (!res.ok) return;
-        const data = (await res.json()) as { status?: string; verifiedBy?: string };
-        if (data.status === 'CONFIRMED') {
-          setCompletedTx((prev) =>
-            prev && prev.id === sessionId
-              ? {
-                  ...prev,
-                  status: 'CAPTURED',
-                  webhookStatus: 'DELIVERED',
-                  updatedAt: new Date().toISOString(),
-                }
-              : prev
-          );
-          setBankSmsNotice(
-            data.verifiedBy === 'BANK_ALERT_MATCH' ||
-              data.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
-              data.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
-              ? 'Confirmed automatically via matching Bank Credit Alert!'
-              : data.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
-                ? 'Confirmed automatically in Sandbox Auto-Capture mode.'
-                : 'Confirmed by merchant bank verification.'
-          );
-          onServerSessionsChanged?.();
-        } else if (data.status === 'REJECTED') {
-          setCompletedTx((prev) =>
-            prev && prev.id === sessionId
-              ? { ...prev, status: 'FAILED', updatedAt: new Date().toISOString() }
-              : prev
-          );
-          onServerSessionsChanged?.();
-        }
+        const data = (await res.json()) as LiveServerSessionSummary;
+        handleSessionPayload(data);
       } catch {
         // Ignore transient poll error
       }
     }, 2500);
-    return () => window.clearInterval(id);
+
+    return () => {
+      active = false;
+      eventSource?.close();
+      window.clearInterval(id);
+    };
   }, [completedTx?.id, completedTx?.status, onServerSessionsChanged]);
 
   // Fetch genuine scannable UPI QR whenever UPI tab is active or amount/order changes
@@ -343,6 +391,7 @@ export function HostedCheckoutView({
     setSessionSecondsLeft(480);
     setPending3ds(null);
     setCompletedTx(null);
+    setReceiptMeta(null);
     setFormError('');
     setOtpError('');
     setOtpInput('');
@@ -661,9 +710,7 @@ export function HostedCheckoutView({
             }),
           }
         );
-        const submitData = (await submitRes.json()) as {
-          id?: string;
-          status?: string;
+        const submitData = (await submitRes.json()) as Partial<LiveServerSessionSummary> & {
           autoConfirmed?: boolean;
           error?: string;
         };
@@ -678,13 +725,42 @@ export function HostedCheckoutView({
         serverAutoConfirmed = Boolean(submitData.autoConfirmed || submitData.status === 'CONFIRMED');
         if (serverAutoConfirmed) {
           requiresManualBankCheck = false;
-          setBankSmsNotice('Automatically matched against an existing incoming Bank Credit Alert!');
+          setReceiptMeta({
+            receiptId: submitData.receiptId || `RCPT-${createdSession.id.slice(3, 11).toUpperCase()}`,
+            confirmationId:
+              submitData.confirmationId || `CNF_${createdSession.id.slice(3, 13).toUpperCase()}`,
+            confirmationProof: submitData.confirmationProof || '',
+            verifiedBy: submitData.verifiedBy || 'BANK_ALERT_MATCH',
+          });
+          setBankSmsNotice(
+            submitData.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+              ? 'Confirmed automatically in Sandbox Auto-Capture mode.'
+              : 'Automatically matched against an existing incoming Bank Credit Alert!'
+          );
         } else if (config.upiVerificationMode === 'AUTO_CAPTURE' && !standaloneMode) {
           // In sandbox instant-capture mode, also confirm the server session so status stays consistent
-          await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(createdSession.id)}/confirm`, {
-            method: 'POST',
-            body: JSON.stringify({ utr: submittedUtrClean }),
-          });
+          const confirmRes = await merchantApiFetch(
+            `/api/v1/sessions/${encodeURIComponent(createdSession.id)}/confirm`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ utr: submittedUtrClean }),
+            }
+          );
+          const confirmData = (await confirmRes.json()) as {
+            session?: LiveServerSessionSummary;
+          };
+          if (confirmData.session) {
+            setReceiptMeta({
+              receiptId:
+                confirmData.session.receiptId ||
+                `RCPT-${createdSession.id.slice(3, 11).toUpperCase()}`,
+              confirmationId:
+                confirmData.session.confirmationId ||
+                `CNF_${createdSession.id.slice(3, 13).toUpperCase()}`,
+              confirmationProof: confirmData.session.confirmationProof || '',
+              verifiedBy: confirmData.session.verifiedBy || 'MERCHANT_MANUAL',
+            });
+          }
         }
         onServerSessionsChanged?.();
       }
@@ -863,6 +939,22 @@ export function HostedCheckoutView({
             </div>
 
             <dl className="divide-y divide-slate-100 border-y border-slate-200 text-sm">
+              {completedTx.status === 'CAPTURED' && (
+                <>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-slate-500">Receipt Number</dt>
+                    <dd className="font-mono text-xs font-semibold text-slate-900">
+                      {receiptMeta?.receiptId || `RCPT-${completedTx.orderId.replace(/[^A-Z0-9]/gi, '').slice(-8).toUpperCase()}`}
+                    </dd>
+                  </div>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-slate-500">Gateway Confirmation ID</dt>
+                    <dd className="font-mono text-xs font-semibold text-emerald-700">
+                      {receiptMeta?.confirmationId || `CNF_${completedTx.id.replace(/[^A-Z0-9]/gi, '').slice(-10).toUpperCase()}`}
+                    </dd>
+                  </div>
+                </>
+              )}
               <div className="py-2.5 flex justify-between gap-4">
                 <dt className="text-slate-500">Order Reference</dt>
                 <dd className="font-mono text-xs text-slate-900">{completedTx.orderId}</dd>
@@ -910,7 +1002,56 @@ export function HostedCheckoutView({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 print:hidden">
+              {completedTx.status === 'CAPTURED' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadPaymentReceipt({
+                        receiptId:
+                          receiptMeta?.receiptId ||
+                          `RCPT-${completedTx.orderId.replace(/[^A-Z0-9]/gi, '').slice(-8).toUpperCase()}`,
+                        confirmationId:
+                          receiptMeta?.confirmationId ||
+                          `CNF_${completedTx.id.replace(/[^A-Z0-9]/gi, '').slice(-10).toUpperCase()}`,
+                        orderId: completedTx.orderId,
+                        sessionId: completedTx.id,
+                        amount: completedTx.amount,
+                        currency: completedTx.currency,
+                        description: draft.description,
+                        merchantName: config.brandName,
+                        merchantVpa: config.upiVpa,
+                        merchantSupportEmail: config.supportEmail,
+                        customerName: completedTx.customerName,
+                        customerEmail: completedTx.customerEmail,
+                        methodLabel: methodLabel(completedTx.method),
+                        utr: completedTx.utr || 'Confirmed',
+                        verificationSource:
+                          receiptMeta?.verifiedBy === 'BANK_ALERT_MATCH' ||
+                          receiptMeta?.verifiedBy === 'BANK_ALERT_ORDER_MATCH' ||
+                          receiptMeta?.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
+                            ? 'Automatic Bank Credit Alert Match'
+                            : 'Gateway Confirmed',
+                        confirmedAt: completedTx.updatedAt,
+                        confirmationProof: receiptMeta?.confirmationProof,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    Download Receipt
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
+                  >
+                    <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                    Print Receipt
+                  </button>
+                </>
+              )}
               {completedTx.status === 'INITIATED' && !standaloneMode && completedTx.id.startsWith('cs_') && (
                 <button
                   type="button"
@@ -924,7 +1065,7 @@ export function HostedCheckoutView({
               <button
                 type="button"
                 onClick={() => resetSession()}
-                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors"
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
               >
                 {standaloneMode ? 'Make Another Payment' : 'Start New Payment'}
               </button>
