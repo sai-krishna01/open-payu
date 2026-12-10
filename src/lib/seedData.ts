@@ -1,4 +1,4 @@
-import type { BannedDevice, MerchantConfig, TransactionRecord, WebhookDelivery } from '../types/gateway';
+import type { BannedDevice, MerchantConfig, TransactionRecord, WebhookDelivery } from '../types/gateway.ts';
 
 export function createDefaultMerchantConfig(ownerId = 'sandbox_merchant'): MerchantConfig {
   const now = new Date().toISOString();

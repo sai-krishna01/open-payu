@@ -5,7 +5,7 @@ import {
   createSeedBannedDevices,
   createSeedTransactions,
   createSeedWebhookDeliveries,
-} from '../lib/seedData';
+} from '../lib/seedData.ts';
 import type {
   BannedDevice,
   Currency,
@@ -13,7 +13,7 @@ import type {
   PaymentMethod,
   TransactionRecord,
   WebhookDelivery,
-} from '../types/gateway';
+} from '../types/gateway.ts';
 
 export interface PersistedConsoleState {
   version: 1;

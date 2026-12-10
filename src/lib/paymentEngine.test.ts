@@ -5,6 +5,7 @@ import {
   canTransitionStatus,
   detectCardNetwork,
   extractBin,
+  extractUtrFromText,
   luhnCheck,
   maskPan,
   validateCvc,
@@ -89,4 +90,17 @@ test('buildPaymentLinkUrl and parsePaymentLinkParams round-trip safely and sanit
   assert.equal(parsed.description, 'Web Design Retainer');
   assert.equal(parsePaymentLinkParams('?foo=bar'), null);
 });
+
+test('extractUtrFromText extracts 12-digit UTR from pasted UPI/bank SMS while ignoring account numbers', () => {
+  assert.equal(extractUtrFromText('434298765432'), '434298765432');
+  assert.equal(
+    extractUtrFromText('Paid Rs 499 from A/c 50200048192041 via UPI Ref No 434211223344'),
+    '434211223344'
+  );
+  assert.equal(
+    extractUtrFromText('UPI/CR/434255667788/AEGISPAY'),
+    '434255667788'
+  );
+});
+
 

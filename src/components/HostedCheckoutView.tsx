@@ -22,6 +22,7 @@ import { downloadPaymentReceipt } from '../lib/receiptExport';
 import {
   detectCardNetwork,
   extractBin,
+  extractUtrFromText,
   formatCardDisplay,
   formatCurrency,
   generateOrderId,
@@ -42,6 +43,7 @@ import type {
   TransactionRecord,
 } from '../types/gateway';
 import { methodLabel } from './StatusText';
+import { UpiAppLauncherPanel } from './UpiAppLauncherPanel';
 
 interface HostedCheckoutViewProps {
   config: MerchantConfig;
@@ -153,9 +155,9 @@ export function HostedCheckoutView({
   const [cardExpiry, setCardExpiry] = useState('12/29');
   const [cardCvc, setCardCvc] = useState('842');
 
-  // UPI state
+  // UPI & live cross-device server session state
+  const [liveCheckoutSession, setLiveCheckoutSession] = useState<LiveServerSessionSummary | null>(null);
   const [upiQrDataUrl, setUpiQrDataUrl] = useState('');
-  const [upiUri, setUpiUri] = useState('');
   const [upiPayerVpa, setUpiPayerVpa] = useState('');
   const [upiUtr, setUpiUtr] = useState('');
   const [copiedKey, setCopiedKey] = useState<string>('');
@@ -297,48 +299,154 @@ export function HostedCheckoutView({
     };
   }, [completedTx?.id, completedTx?.status, onServerSessionsChanged]);
 
-  // Fetch genuine scannable UPI QR whenever UPI tab is active or amount/order changes
+  // Auto-create a live server-verified session whenever UPI or Direct Bank Transfer is selected
+  // so scanning QR from ANY device auto-detects & completes live via SSE (no manual UTR needed)
   useEffect(() => {
-    if (selectedMethod !== 'UPI' || completedTx) return;
-    let cancelled = false;
+    const needsLiveSession =
+      selectedMethod === 'UPI' ||
+      (selectedMethod === 'NETBANKING' && bankMode === 'DIRECT_TRANSFER' && hasDirectBankDetails);
+    if (!needsLiveSession || completedTx || !draft.amount || draft.amount <= 0) {
+      return;
+    }
 
-    async function loadQr() {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch('/api/gateway/upi-qr', {
+        const res = await fetch('/api/v1/public/checkout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            vpa: config.upiVpa,
-            merchantName: config.brandName,
-            amount: draft.amount,
             orderId: draft.orderId,
+            amount: Number(draft.amount),
             currency: draft.currency,
+            description: draft.description,
+            merchantName: config.brandName,
+            upiId: config.upiVpa,
+            payoutAccountName: config.payoutAccountName,
+            payoutBankName: config.payoutBankName,
+            payoutAccountNumber: config.payoutAccountNumber,
+            payoutIfscOrSwift: config.payoutIfscOrSwift,
+            customerName: draft.customerName,
+            customerEmail: draft.customerEmail,
           }),
         });
-        if (!res.ok) return;
-        const data = (await res.json()) as { upiUri: string; qrDataUrl: string };
-        if (!cancelled) {
-          setUpiUri(data.upiUri);
-          setUpiQrDataUrl(data.qrDataUrl);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as LiveServerSessionSummary;
+        if (!cancelled && data.id) {
+          setLiveCheckoutSession(data);
+          if (data.upiQrDataUrl) setUpiQrDataUrl(data.upiQrDataUrl);
+          onServerSessionsChanged?.();
         }
       } catch {
-        // Silently ignore transient QR reload error
+        // Fallback to stateless QR if offline
       }
-    }
+    }, 260);
 
-    void loadQr();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
     selectedMethod,
+    bankMode,
+    hasDirectBankDetails,
     config.upiVpa,
     config.brandName,
+    config.payoutAccountName,
+    config.payoutBankName,
+    config.payoutAccountNumber,
+    config.payoutIfscOrSwift,
     draft.amount,
     draft.orderId,
     draft.currency,
+    draft.description,
     completedTx,
   ]);
+
+  // Real-time cross-device SSE + polling listener while OPEN on UPI / Direct Bank Transfer
+  useEffect(() => {
+    if (!liveCheckoutSession?.id || completedTx) return;
+    const sessionId = liveCheckoutSession.id;
+    let active = true;
+
+    const handleLiveAutoDetect = (data: Partial<LiveServerSessionSummary>) => {
+      if (!active || (data.id && data.id !== sessionId)) return;
+      if (data.status === 'CONFIRMED') {
+        const now = data.verifiedAt || new Date().toISOString();
+        const isDirectBank = selectedMethod === 'NETBANKING';
+        const txRecord: TransactionRecord = {
+          id: sessionId,
+          ownerId: config.ownerId,
+          orderId: data.orderId || draft.orderId,
+          amount: Number(data.amount || draft.amount),
+          currency: (data.currency || draft.currency) as Currency,
+          method: isDirectBank ? 'NETBANKING' : 'UPI',
+          status: 'CAPTURED',
+          customerName: data.customerName || draft.customerName || 'Customer',
+          customerEmail: data.customerEmail || draft.customerEmail || 'direct-checkout@customer',
+          instrumentSummary: isDirectBank
+            ? `Direct Bank Transfer · ${config.payoutBankName || 'Merchant Bank'}`
+            : `UPI QR · ${config.upiVpa}`,
+          tokenId: sessionId,
+          utr: data.submittedUtr || 'Auto-Verified',
+          riskScore: liveRiskPreview.score,
+          riskDecision: 'ALLOW',
+          riskReasons: ['Auto-detected live across devices via incoming bank / UPI confirmation'],
+          deviceFingerprint: currentFingerprint,
+          threeDsStatus: 'NOT_REQUIRED',
+          webhookStatus: 'DELIVERED',
+          createdAt: data.createdAt || now,
+          updatedAt: now,
+        };
+        setReceiptMeta({
+          receiptId: data.receiptId || `RCPT-${sessionId.slice(3, 11).toUpperCase()}`,
+          confirmationId: data.confirmationId || `CNF_${sessionId.slice(3, 13).toUpperCase()}`,
+          confirmationProof: data.confirmationProof || '',
+          verifiedBy: data.verifiedBy || 'BANK_ALERT_AMOUNT_MATCH',
+        });
+        setBankSmsNotice('Payment automatically detected and verified!');
+        setCompletedTx(txRecord);
+        onServerSessionsChanged?.();
+      }
+    };
+
+    let eventSource: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof window.EventSource === 'function') {
+      try {
+        eventSource = new window.EventSource(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`
+        );
+        eventSource.addEventListener('session', (evt) => {
+          try {
+            handleLiveAutoDetect(JSON.parse((evt as MessageEvent).data) as LiveServerSessionSummary);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        eventSource = null;
+      }
+    }
+
+    const pollId = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as LiveServerSessionSummary;
+        handleLiveAutoDetect(data);
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2500);
+
+    return () => {
+      active = false;
+      eventSource?.close();
+      window.clearInterval(pollId);
+    };
+  }, [liveCheckoutSession?.id, completedTx]);
 
   const cardDigits = sanitizeDigits(cardNumber);
   const detectedNetwork = detectCardNetwork(cardDigits);
@@ -391,6 +499,7 @@ export function HostedCheckoutView({
     setSessionSecondsLeft(480);
     setPending3ds(null);
     setCompletedTx(null);
+    setLiveCheckoutSession(null);
     setReceiptMeta(null);
     setFormError('');
     setOtpError('');
@@ -638,13 +747,16 @@ export function HostedCheckoutView({
 
     const isDirectBank = selectedMethod === 'NETBANKING' && bankMode === 'DIRECT_TRANSFER';
 
-    if (selectedMethod === 'UPI' && !validateUtr(upiUtr)) {
-      setFormError('Enter a valid 12 to 22 character Bank UTR / RRN reference to submit payment.');
-      return;
-    }
-    if (isDirectBank && !validateUtr(bankTransferUtr)) {
-      setFormError('Enter your 12 to 22 character IMPS / NEFT / Wire reference number after transferring.');
-      return;
+    const rawOptionalUtr = (selectedMethod === 'UPI' ? upiUtr : isDirectBank ? bankTransferUtr : '').trim();
+    let normalizedOptionalUtr = '';
+    if (rawOptionalUtr) {
+      normalizedOptionalUtr = extractUtrFromText(rawOptionalUtr);
+      if (!validateUtr(normalizedOptionalUtr)) {
+        setFormError(
+          'Optional Bank UTR must be 12 to 22 alphanumeric characters (or leave blank to auto-verify without UTR).'
+        );
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -665,44 +777,43 @@ export function HostedCheckoutView({
       let tokenId = '';
       let serverAutoConfirmed = false;
 
-      // Register real UPI / Direct Bank Transfer UTRs against the server anti-replay verification engine
+      // Register real UPI / Direct Bank Transfer via live server session (works with OR without manual UTR)
       if (!isBlocked && (selectedMethod === 'UPI' || isDirectBank)) {
-        const submittedUtrClean = (
-          selectedMethod === 'UPI' ? upiUtr : bankTransferUtr
-        )
-          .trim()
-          .toUpperCase();
-        const createRes = await fetch('/api/v1/public/checkout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            orderId: draft.orderId,
-            amount: Number(draft.amount),
-            currency: draft.currency,
-            description: draft.description,
-            merchantName: config.brandName,
-            upiId: config.upiVpa,
-            payoutAccountName: config.payoutAccountName,
-            payoutBankName: config.payoutBankName,
-            payoutAccountNumber: config.payoutAccountNumber,
-            payoutIfscOrSwift: config.payoutIfscOrSwift,
-            customerName: customer.name,
-            customerEmail: customer.email,
-          }),
-        });
-        const createdSession = (await createRes.json()) as { id?: string; error?: string };
-        if (!createRes.ok || !createdSession.id) {
-          setFormError(createdSession.error || 'Could not initialize server verification session.');
-          return;
+        let activeSessionId = liveCheckoutSession?.id || '';
+        if (!activeSessionId) {
+          const createRes = await fetch('/api/v1/public/checkout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              orderId: draft.orderId,
+              amount: Number(draft.amount),
+              currency: draft.currency,
+              description: draft.description,
+              merchantName: config.brandName,
+              upiId: config.upiVpa,
+              payoutAccountName: config.payoutAccountName,
+              payoutBankName: config.payoutBankName,
+              payoutAccountNumber: config.payoutAccountNumber,
+              payoutIfscOrSwift: config.payoutIfscOrSwift,
+              customerName: customer.name,
+              customerEmail: customer.email,
+            }),
+          });
+          const createdSession = (await createRes.json()) as { id?: string; error?: string };
+          if (!createRes.ok || !createdSession.id) {
+            setFormError(createdSession.error || 'Could not initialize server verification session.');
+            return;
+          }
+          activeSessionId = createdSession.id;
         }
 
-        const submitRes = await fetch(
-          `/api/v1/sessions/${encodeURIComponent(createdSession.id)}/submit-utr`,
+        const claimRes = await fetch(
+          `/api/v1/sessions/${encodeURIComponent(activeSessionId)}/claim-payment`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              utr: submittedUtrClean,
+              utr: normalizedOptionalUtr || undefined,
               rail: isDirectBank ? 'BANK_TRANSFER' : 'UPI',
               payerVpa: upiPayerVpa.trim(),
               customerName: customer.name,
@@ -710,53 +821,53 @@ export function HostedCheckoutView({
             }),
           }
         );
-        const submitData = (await submitRes.json()) as Partial<LiveServerSessionSummary> & {
+        const claimData = (await claimRes.json()) as Partial<LiveServerSessionSummary> & {
           autoConfirmed?: boolean;
           error?: string;
         };
-        if (!submitRes.ok) {
-          setFormError(
-            submitData.error || 'UTR validation failed (duplicate or invalid bank reference).'
-          );
+        if (!claimRes.ok) {
+          setFormError(claimData.error || 'Could not verify payment status.');
           return;
         }
 
-        txId = createdSession.id;
-        serverAutoConfirmed = Boolean(submitData.autoConfirmed || submitData.status === 'CONFIRMED');
+        txId = activeSessionId;
+        utr = claimData.submittedUtr || normalizedOptionalUtr;
+        serverAutoConfirmed = Boolean(claimData.autoConfirmed || claimData.status === 'CONFIRMED');
         if (serverAutoConfirmed) {
           requiresManualBankCheck = false;
           setReceiptMeta({
-            receiptId: submitData.receiptId || `RCPT-${createdSession.id.slice(3, 11).toUpperCase()}`,
+            receiptId: claimData.receiptId || `RCPT-${activeSessionId.slice(3, 11).toUpperCase()}`,
             confirmationId:
-              submitData.confirmationId || `CNF_${createdSession.id.slice(3, 13).toUpperCase()}`,
-            confirmationProof: submitData.confirmationProof || '',
-            verifiedBy: submitData.verifiedBy || 'BANK_ALERT_MATCH',
+              claimData.confirmationId || `CNF_${activeSessionId.slice(3, 13).toUpperCase()}`,
+            confirmationProof: claimData.confirmationProof || '',
+            verifiedBy: claimData.verifiedBy || 'BANK_ALERT_MATCH',
           });
           setBankSmsNotice(
-            submitData.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
-              ? 'Confirmed automatically in Sandbox Auto-Capture mode.'
-              : 'Automatically matched against an existing incoming Bank Credit Alert!'
+            claimData.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+              ? 'Payment automatically captured and confirmed!'
+              : 'Automatically matched against an existing incoming Bank / UPI Credit Alert!'
           );
         } else if (config.upiVerificationMode === 'AUTO_CAPTURE' && !standaloneMode) {
-          // In sandbox instant-capture mode, also confirm the server session so status stays consistent
           const confirmRes = await merchantApiFetch(
-            `/api/v1/sessions/${encodeURIComponent(createdSession.id)}/confirm`,
+            `/api/v1/sessions/${encodeURIComponent(activeSessionId)}/confirm`,
             {
               method: 'POST',
-              body: JSON.stringify({ utr: submittedUtrClean }),
+              body: JSON.stringify({ utr: normalizedOptionalUtr || undefined }),
             }
           );
           const confirmData = (await confirmRes.json()) as {
             session?: LiveServerSessionSummary;
           };
           if (confirmData.session) {
+            requiresManualBankCheck = false;
+            utr = confirmData.session.submittedUtr || utr;
             setReceiptMeta({
               receiptId:
                 confirmData.session.receiptId ||
-                `RCPT-${createdSession.id.slice(3, 11).toUpperCase()}`,
+                `RCPT-${activeSessionId.slice(3, 11).toUpperCase()}`,
               confirmationId:
                 confirmData.session.confirmationId ||
-                `CNF_${createdSession.id.slice(3, 13).toUpperCase()}`,
+                `CNF_${activeSessionId.slice(3, 13).toUpperCase()}`,
               confirmationProof: confirmData.session.confirmationProof || '',
               verifiedBy: confirmData.session.verifiedBy || 'MERCHANT_MANUAL',
             });
@@ -767,12 +878,12 @@ export function HostedCheckoutView({
 
       if (selectedMethod === 'UPI') {
         instrumentSummary = `UPI QR · ${upiPayerVpa.trim() || config.upiVpa}`;
-        utr = isBlocked ? '' : upiUtr.trim().toUpperCase();
+        utr = isBlocked ? '' : utr;
         tokenId = isBlocked ? '' : txId;
       } else if (selectedMethod === 'NETBANKING') {
         if (isDirectBank) {
           instrumentSummary = `Direct Bank Transfer · ${config.payoutBankName || 'Merchant Bank'}`;
-          utr = isBlocked ? '' : bankTransferUtr.trim().toUpperCase();
+          utr = isBlocked ? '' : utr;
           tokenId = isBlocked ? '' : txId;
         } else {
           instrumentSummary = `${selectedBank} NetBanking`;
@@ -828,7 +939,7 @@ export function HostedCheckoutView({
   }
 
   async function handleSimulateBankSmsForReceipt() {
-    if (!completedTx || !completedTx.utr) return;
+    if (!completedTx) return;
     setSimulatingBankSms(true);
     setBankSmsNotice('');
     try {
@@ -838,26 +949,44 @@ export function HostedCheckoutView({
           : completedTx.currency === 'EUR'
             ? 'EUR '
             : 'Rs. ';
+      const rawText = completedTx.utr
+        ? `${prefix}${completedTx.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${completedTx.utr}`
+        : `You received ${prefix}${completedTx.amount.toFixed(2)} from ${completedTx.customerName || 'Customer'} on Google Pay for ${completedTx.orderId}`;
       const res = await merchantApiFetch('/api/v1/bank-alerts/ingest', {
         method: 'POST',
-        body: JSON.stringify({
-          rawText: `${prefix}${completedTx.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${completedTx.utr}`,
-        }),
+        body: JSON.stringify({ rawText }),
       });
-      const data = (await res.json()) as { matched?: boolean; error?: string };
+      const data = (await res.json()) as {
+        matched?: boolean;
+        error?: string;
+        confirmedSession?: LiveServerSessionSummary | null;
+      };
       if (!res.ok) {
         setBankSmsNotice(data.error || 'Could not ingest test bank alert.');
         return;
       }
       if (data.matched) {
+        const cs = data.confirmedSession;
         setCompletedTx((prev) =>
           prev
-            ? { ...prev, status: 'CAPTURED', webhookStatus: 'DELIVERED', updatedAt: new Date().toISOString() }
+            ? {
+                ...prev,
+                status: 'CAPTURED',
+                utr: cs?.submittedUtr || prev.utr || 'Auto-Verified',
+                webhookStatus: 'DELIVERED',
+                updatedAt: new Date().toISOString(),
+              }
             : prev
         );
-        setBankSmsNotice(
-          `Bank credit SMS matched (UTR ${completedTx.utr}) — order auto-confirmed!`
-        );
+        if (cs) {
+          setReceiptMeta({
+            receiptId: cs.receiptId || `RCPT-${cs.id.slice(3, 11).toUpperCase()}`,
+            confirmationId: cs.confirmationId || `CNF_${cs.id.slice(3, 13).toUpperCase()}`,
+            confirmationProof: cs.confirmationProof || '',
+            verifiedBy: cs.verifiedBy || 'BANK_ALERT_AMOUNT_MATCH',
+          });
+        }
+        setBankSmsNotice('Bank / UPI credit alert matched — payment auto-confirmed!');
         onServerSessionsChanged?.();
       }
     } finally {
@@ -932,7 +1061,9 @@ export function HostedCheckoutView({
                   {completedTx.status === 'BLOCKED'
                     ? 'This attempt violated one or more gateway security policies and was rejected prior to settlement.'
                     : completedTx.status === 'INITIATED'
-                    ? `Your reference ${completedTx.utr} has been sent to ${config.brandName}. Once the merchant verifies the credit in their bank account, your order will be confirmed.`
+                    ? completedTx.utr
+                      ? `Reference ${completedTx.utr} has been sent to ${config.brandName}. This page auto-updates the instant the bank credit alert matches or the merchant confirms.`
+                      : `We notified ${config.brandName} that you paid. This page auto-completes the instant the incoming bank/UPI alert matches or the merchant confirms.`
                     : `Order ${completedTx.orderId} has been settled via ${methodLabel(completedTx.method)} and an HMAC-SHA256 webhook was recorded.`}
                 </p>
               </div>
@@ -1429,26 +1560,18 @@ export function HostedCheckoutView({
                       </div>
                     </div>
 
-                    <div>
-                      <p className="text-xs font-medium text-slate-500">UPI App Deep Link</p>
-                      <div className="mt-1 flex items-center gap-2">
-                        <code className="flex-1 text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 truncate">
-                          {upiUri || 'upi://pay?...'}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => copyWithFeedback('uri', upiUri)}
-                          aria-label="Copy UPI intent URI"
-                          className="p-2 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 shrink-0"
-                        >
-                          {copiedKey === 'uri' ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
+                    <UpiAppLauncherPanel
+                      vpa={config.upiVpa}
+                      merchantName={config.brandName}
+                      amount={Number(draft.amount) || 1}
+                      currency={draft.currency}
+                      orderId={draft.orderId}
+                      qrDataUrl={upiQrDataUrl}
+                      embedded={false}
+                      sessionId={liveCheckoutSession?.id || ''}
+                      copiedKey={copiedKey}
+                      onCopy={copyWithFeedback}
+                    />
 
                     <div>
                       <label htmlFor="upi-payer-vpa" className="block text-xs font-medium text-slate-700 mb-1">
@@ -1467,50 +1590,59 @@ export function HostedCheckoutView({
                 </div>
 
                 <div className="pt-4 border-t border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="upi-utr-input" className="text-xs font-medium text-slate-700">
-                      12-Digit UPI Transaction Reference (UTR / RRN)
-                    </label>
-                    {!standaloneMode && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setUpiUtr(`4342${Math.floor(10000000 + Math.random() * 89999999)}`)
-                        }
-                        className="text-xs font-medium text-blue-700 hover:underline"
-                      >
-                        Fill Sample UTR
-                      </button>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900">
+                      Live Auto-Detection Active {liveCheckoutSession ? `(${liveCheckoutSession.id})` : ''}
+                    </span>
+                    <span className="text-[11px] font-medium text-emerald-700">
+                      {config.upiVerificationMode === 'AUTO_CAPTURE'
+                        ? 'Auto-capture enabled · No UTR required'
+                        : 'Auto-completes on bank/UPI alert'}
+                    </span>
                   </div>
-                  <div className="flex flex-col sm:flex-row gap-3">
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full px-5 py-2.5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50 whitespace-nowrap"
+                    style={{ backgroundColor: config.accentColor }}
+                  >
+                    {submitting
+                      ? 'Verifying Payment...'
+                      : config.upiVerificationMode === 'AUTO_CAPTURE'
+                        ? "I've Paid — Auto-Capture & Confirm"
+                        : "I've Paid — Auto-Verify Payment"}
+                  </button>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="upi-utr-input" className="text-[11px] font-medium text-slate-600">
+                        Optional: 12-Digit UPI UTR / Paste Bank SMS (not required)
+                      </label>
+                      {!standaloneMode && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setUpiUtr(`4342${Math.floor(10000000 + Math.random() * 89999999)}`)
+                          }
+                          className="text-[11px] font-medium text-blue-700 hover:underline"
+                        >
+                          Fill Sample UTR
+                        </button>
+                      )}
+                    </div>
                     <input
                       id="upi-utr-input"
                       type="text"
-                      required
                       value={upiUtr}
-                      onChange={(e) => setUpiUtr(e.target.value)}
-                      placeholder="e.g. 434291847261"
-                      className="flex-1 h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setUpiUtr(val.length > 26 ? extractUtrFromText(val) : val);
+                      }}
+                      placeholder="Leave blank to auto-detect, or paste UTR / SMS"
+                      className="w-full h-9 px-3 text-xs font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
-                    <button
-                      type="submit"
-                      disabled={submitting}
-                      className="px-5 py-2.5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50 whitespace-nowrap shrink-0"
-                      style={{ backgroundColor: config.accentColor }}
-                    >
-                      {submitting
-                        ? 'Submitting...'
-                        : config.upiVerificationMode === 'MANUAL_REVIEW'
-                        ? 'Submit UTR for Approval'
-                        : 'Verify UTR & Capture'}
-                    </button>
                   </div>
-                  <p className="text-[11px] text-slate-500">
-                    {config.upiVerificationMode === 'MANUAL_REVIEW'
-                      ? 'Scan & pay with GPay, PhonePe, or Paytm, then paste the 12-digit UTR above. The merchant verifies receipt in their bank account to confirm your order.'
-                      : 'Instant sandbox auto-capture mode active.'}
-                  </p>
                 </div>
               </form>
             )}
@@ -1603,47 +1735,49 @@ export function HostedCheckoutView({
                       </dl>
                     </div>
 
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="bank-utr-input" className="text-xs font-medium text-slate-700">
-                          Bank Transfer Reference / UTR Number
-                        </label>
-                        {!standaloneMode && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBankTransferUtr(
-                                `IMPS${Math.floor(1000000000 + Math.random() * 8999999999)}`
-                              )
-                            }
-                            className="text-xs font-medium text-blue-700 hover:underline"
-                          >
-                            Fill Sample Ref
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex flex-col sm:flex-row gap-3">
+                    <div className="space-y-3">
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="w-full px-5 py-2.5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50 whitespace-nowrap"
+                        style={{ backgroundColor: config.accentColor }}
+                      >
+                        {submitting
+                          ? 'Verifying Transfer...'
+                          : config.upiVerificationMode === 'AUTO_CAPTURE'
+                            ? "I've Transferred — Auto-Capture & Confirm"
+                            : "I've Transferred — Auto-Verify Payment"}
+                      </button>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="bank-utr-input" className="text-[11px] font-medium text-slate-600">
+                            Optional: Bank Transfer Reference / UTR (not required)
+                          </label>
+                          {!standaloneMode && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBankTransferUtr(
+                                  `IMPS${Math.floor(1000000000 + Math.random() * 8999999999)}`
+                                )
+                              }
+                              className="text-[11px] font-medium text-blue-700 hover:underline"
+                            >
+                              Fill Sample Ref
+                            </button>
+                          )}
+                        </div>
                         <input
                           id="bank-utr-input"
                           type="text"
-                          required
                           value={bankTransferUtr}
-                          onChange={(e) => setBankTransferUtr(e.target.value)}
-                          placeholder="e.g. IMPS4342918472"
-                          className="flex-1 h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBankTransferUtr(val.length > 26 ? extractUtrFromText(val) : val);
+                          }}
+                          placeholder="Leave blank to auto-detect, or paste IMPS / NEFT Ref"
+                          className="w-full h-9 px-3 text-xs font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                         />
-                        <button
-                          type="submit"
-                          disabled={submitting}
-                          className="px-5 py-2.5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50 whitespace-nowrap shrink-0"
-                          style={{ backgroundColor: config.accentColor }}
-                        >
-                          {submitting
-                            ? 'Submitting...'
-                            : config.upiVerificationMode === 'MANUAL_REVIEW'
-                            ? 'Submit Transfer Reference'
-                            : 'Verify & Capture'}
-                        </button>
                       </div>
                     </div>
                   </div>

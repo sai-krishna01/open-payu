@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  CheckCircle2,
   Code2,
   CreditCard,
   HardDrive,
@@ -10,6 +11,7 @@ import {
   Plus,
   Shield,
   X,
+  XCircle,
 } from 'lucide-react';
 import { DevelopersBrandingView } from './components/DevelopersBrandingView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -23,6 +25,7 @@ import { merchantApiFetch, type LiveServerSessionSummary } from './lib/consoleAp
 import { mergeServerSessionsIntoLedger } from './lib/sessionLedger';
 import {
   buildPaymentLinkUrl,
+  formatCurrency,
   parsePaymentLinkParams,
   type PaymentLinkPayload,
 } from './lib/paymentEngine';
@@ -122,6 +125,7 @@ function GatewayConsole() {
   const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
   const [attemptTimestamps, setAttemptTimestamps] = useState<number[]>([]);
   const [serverSessions, setServerSessions] = useState<LiveServerSessionSummary[]>([]);
+  const [confirmingSessionId, setConfirmingSessionId] = useState('');
 
   const currentFingerprint = useMemo(() => {
     if (typeof window === 'undefined') return 'fp_server0000000000';
@@ -235,15 +239,53 @@ function GatewayConsole() {
     }
   }
 
-  // Keep real server payment sessions synced with Overview & Transactions while in console
+  // Keep real server payment sessions synced in real time via SSE (plus fallback polling)
   useEffect(() => {
     if (liveSessionRoute || standaloneSession) return;
     void refreshServerSessions();
+
+    let source: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof window.EventSource === 'function') {
+      try {
+        source = new window.EventSource('/api/v1/merchant/events');
+        source.addEventListener('merchant_update', (event) => {
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as {
+              sessions?: LiveServerSessionSummary[];
+            };
+            if (Array.isArray(payload.sessions)) {
+              setServerSessions(payload.sessions);
+            }
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        source = null;
+      }
+    }
+
     const id = window.setInterval(() => {
       void refreshServerSessions();
-    }, 5000);
-    return () => window.clearInterval(id);
+    }, 6000);
+    return () => {
+      source?.close();
+      window.clearInterval(id);
+    };
   }, [liveSessionRoute, standaloneSession]);
+
+  async function handleQuickConfirmSession(sessionId: string, action: 'confirm' | 'reject') {
+    setConfirmingSessionId(sessionId);
+    try {
+      await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      await refreshServerSessions();
+    } finally {
+      setConfirmingSessionId('');
+    }
+  }
 
   async function persistTransaction(tx: TransactionRecord) {
     try {
@@ -388,10 +430,43 @@ function GatewayConsole() {
     }
   }
 
-  async function handleRefundTransaction(tx: TransactionRecord) {
+  async function handleRefundTransaction(
+    tx: TransactionRecord,
+    reason?: string
+  ): Promise<{ ok: boolean; refundId?: string; error?: string }> {
+    const cleanReason = (reason || '').trim() || 'Merchant issued full refund';
+
+    if (tx.id.startsWith('cs_')) {
+      const res = await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(tx.id)}/refund`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cleanReason }),
+      });
+      const data = (await res.json()) as {
+        session?: LiveServerSessionSummary;
+        error?: string;
+      };
+      if (!res.ok || !data.session) {
+        return { ok: false, error: data.error || 'Could not process refund on gateway server.' };
+      }
+      await refreshServerSessions();
+      const refundedTx: TransactionRecord = {
+        ...tx,
+        status: 'REFUNDED',
+        riskReasons: [
+          `Refunded by merchant (${data.session.refundId || 'RFD'}) — ${cleanReason}`,
+          ...tx.riskReasons,
+        ],
+        webhookStatus: 'DELIVERED',
+        updatedAt: data.session.refundedAt || new Date().toISOString(),
+      };
+      if (selectedTx?.id === tx.id) setSelectedTx(refundedTx);
+      return { ok: true, refundId: data.session.refundId };
+    }
+
     const updated: TransactionRecord = {
       ...tx,
       status: 'REFUNDED',
+      riskReasons: [`Refunded by merchant — ${cleanReason}`, ...tx.riskReasons],
       webhookStatus: 'DELIVERED',
       updatedAt: new Date().toISOString(),
     };
@@ -399,20 +474,21 @@ function GatewayConsole() {
     if (selectedTx?.id === tx.id) setSelectedTx(updated);
     await persistTransaction(updated);
     await signAndLogWebhook(updated, 'payment.refunded');
+    return { ok: true };
   }
 
   async function handleCaptureUtr(tx: TransactionRecord, utr: string) {
     if (tx.id.startsWith('cs_')) {
       const res = await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(tx.id)}/confirm`, {
         method: 'POST',
-        body: JSON.stringify({ utr }),
+        body: JSON.stringify({ utr: utr || undefined }),
       });
       if (res.ok) {
         await refreshServerSessions();
         const confirmedTx: TransactionRecord = {
           ...tx,
           status: 'CAPTURED',
-          utr,
+          utr: utr || tx.utr,
           webhookStatus: 'DELIVERED',
           updatedAt: new Date().toISOString(),
         };
@@ -559,6 +635,11 @@ function GatewayConsole() {
   const pendingBankReviewCount = useMemo(
     () => mergedTransactions.filter((t) => t.status === 'INITIATED').length,
     [mergedTransactions]
+  );
+
+  const awaitingReceiveSessions = useMemo(
+    () => serverSessions.filter((s) => s.status === 'PENDING_VERIFICATION'),
+    [serverSessions]
   );
 
   const currentNavLabel = NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'Overview';
@@ -752,6 +833,63 @@ function GatewayConsole() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1280px] w-full mx-auto">
+          {awaitingReceiveSessions.length > 0 && !stateLoading && (
+            <section
+              aria-label="Incoming payments awaiting receive confirmation"
+              className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-amber-950">
+                  Incoming Payment Awaiting Receive Confirmation ({awaitingReceiveSessions.length})
+                </p>
+                <span className="text-[11px] text-amber-800">
+                  Confirming immediately auto-completes the buyer&apos;s receipt &amp; fires webhooks
+                </span>
+              </div>
+              <div className="divide-y divide-amber-200/70">
+                {awaitingReceiveSessions.slice(0, 3).map((s) => (
+                  <div
+                    key={s.id}
+                    className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span className="font-mono font-semibold text-slate-900">{s.orderId}</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {formatCurrency(s.amount, s.currency)}
+                      </span>
+                      <span className="font-mono text-slate-700">
+                        {s.submittedUtr ? `UTR: ${s.submittedUtr}` : 'Buyer marked paid (no UTR entered)'}
+                      </span>
+                      {s.customerName && (
+                        <span className="text-slate-600">{s.customerName}</span>
+                      )}
+                    </div>
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={confirmingSessionId === s.id}
+                        onClick={() => void handleQuickConfirmSession(s.id, 'confirm')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        {confirmingSessionId === s.id ? 'Confirming...' : 'Confirm Received & Capture'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={confirmingSessionId === s.id}
+                        onClick={() => void handleQuickConfirmSession(s.id, 'reject')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {stateLoading ? (
             <div className="space-y-4 animate-pulse" aria-label="Loading gateway workspace">
               <div className="h-8 w-56 bg-slate-200 rounded-lg" />

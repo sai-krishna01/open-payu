@@ -173,4 +173,19 @@ test('isSameOriginBrowserRequest rejects javascript/invalid origins and mismatch
     }),
     true
   );
+  // Hosted same-origin GET / SSE where browser omits Origin and proxy strips Referer
+  assert.equal(
+    isSameOriginBrowserRequest({
+      host: 'pay.myshop.example',
+      'sec-fetch-site': 'same-origin',
+    }),
+    true
+  );
+  // Raw curl / non-browser request without Origin, Referer, or Sec-Fetch-Site stays blocked
+  assert.equal(
+    isSameOriginBrowserRequest({
+      host: 'pay.myshop.example',
+    }),
+    false
+  );
 });

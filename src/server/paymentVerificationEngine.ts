@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateUtr } from '../lib/paymentEngine';
-import type { Currency } from '../types/gateway';
+import { validateUtr } from '../lib/paymentEngine.ts';
+import type { Currency } from '../types/gateway.ts';
 
 export type ServerSessionStatus =
   | 'OPEN'
   | 'PENDING_VERIFICATION'
   | 'CONFIRMED'
+  | 'REFUNDED'
   | 'REJECTED'
   | 'EXPIRED';
 
@@ -47,6 +48,10 @@ export interface ServerCheckoutSession {
   receiptId: string;
   confirmationId: string;
   matchedAlertId: string;
+  refundId: string;
+  refundAmount: number;
+  refundReason: string;
+  refundedAt: string;
   webhookDeliveryStatus: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
   webhookHttpCode: number;
   createdAt: string;
@@ -86,12 +91,16 @@ export function parseBankCreditNotification(rawText: string): ParsedBankAlert | 
   const text = String(rawText || '').trim();
   if (!text || text.length > 2000) return null;
 
-  // Reject debit / outgoing payment messages unless explicitly stating credited/received
-  const looksLikeCredit =
-    /\b(credited|received|deposited|cr\b|paid you|payment of|transfer received|money received)\b/i.test(
+  // Reject OTP / balance-only / debit alerts so non-credit messages can never confirm an order
+  const looksLikeOtpOrBalanceOnly =
+    /\b(otp|one\s*time\s*password|verification\s*code|avl\.?\s*bal|available\s*balance|closing\s*balance|statement\s*ready)\b/i.test(
       text
     );
-  const looksLikeDebit = /\b(debited|spent|withdrawn|dr\b|paid to|sent to|transferred to)\b/i.test(
+  const looksLikeCredit =
+    /\b(credited|received|deposited|cr\b|paid\s+you|has\s+paid|sent\s+you|payment\s+of|transfer\s+received|money\s+received|received\s+from|settled)\b/i.test(
+      text
+    );
+  const looksLikeDebit = /\b(debited|spent|withdrawn|dr\b|paid\s+to|sent\s+to|transferred\s+to)\b/i.test(
     text
   );
   if (looksLikeDebit && !looksLikeCredit) {
@@ -100,15 +109,18 @@ export function parseBankCreditNotification(rawText: string): ParsedBankAlert | 
   if (!looksLikeCredit) {
     return null;
   }
+  if (looksLikeOtpOrBalanceOnly && !/\b(credited|received|paid\s+you|sent\s+you)\b/i.test(text)) {
+    return null;
+  }
 
-  // Detect currency & amount (e.g. Rs. 1,499.00, INR 1499, ₹2,500, USD 49.99, $49.99, €29.00)
+  // Detect currency & amount (e.g. Rs. 1,499.00, INR 1499, ₹2,500, Rs499/-, USD 49.99, $49.99, €29.00)
   let currency: Currency = 'INR';
   if (/\bUSD\b|\$/i.test(text)) currency = 'USD';
   else if (/\bEUR\b|€/i.test(text)) currency = 'EUR';
 
   const amountPatterns = [
     /(?:rs\.?|inr|₹|usd|\$|eur|€)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i,
-    /([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:inr|rs\.?|usd|eur)\b/i,
+    /([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:\/-|inr|rs\.?|usd|eur)\b/i,
     /(?:amt|amount)\s*(?:credited|received)?\s*[:\-]?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i,
   ];
 
@@ -129,9 +141,9 @@ export function parseBankCreditNotification(rawText: string): ParsedBankAlert | 
   const orderMatch = text.match(/\b((?:ORD|INV|ORDER|CART|SHOP)[_-][a-zA-Z0-9_-]{3,40})\b/i);
   const orderIdHint = orderMatch ? orderMatch[1].toUpperCase() : '';
 
-  // Extract 12-22 char UTR / RRN / Ref No / IMPS / Transaction ID reference
+  // Extract 12-22 char UTR / RRN / Ref No / IMPS / NEFT / Transaction ID reference
   const utrPatterns = [
-    /(?:utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|upi\s*ref(?:\s*no\.?)?|ref(?:\.?\s*no\.?|\s*id|\s*#)?|txn(?:\s*id|\s*ref)?|transaction\s*id|imps(?:\s*ref(?:\s*no\.?)?)?)\s*[:#\-/]?\s*([a-zA-Z0-9]{12,22})\b/i,
+    /(?:utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|upi\s*ref(?:\s*no\.?)?|ref(?:\.?\s*no\.?|\s*id|\s*#)?|txn(?:\s*id|\s*ref)?|transaction\s*id|imps(?:\s*ref(?:\s*no\.?)?)?|neft(?:\s*ref(?:\s*no\.?)?)?)\s*[:#\-/]?\s*([a-zA-Z0-9]{12,22})\b/i,
     /\bupi\/(?:cr|p2a|p2m|p2p)?\/?([0-9]{12})\b/i,
   ];
 
@@ -153,20 +165,34 @@ export function parseBankCreditNotification(rawText: string): ParsedBankAlert | 
     }
   }
 
-  // If no UTR was present, require an explicit orderIdHint so arbitrary balance alerts can never falsely parse
-  if (!utr) {
-    if (!orderIdHint) return null;
-    utr = `BNK${crypto
-      .createHash('sha256')
-      .update(`${currency}|${amount}|${orderIdHint}`)
-      .digest('hex')
-      .slice(0, 12)
-      .toUpperCase()}`;
-  }
-
-  // Optional sender hint (e.g. "from vikram@okaxis" or "by VPA ...")
+  // Optional sender hint (e.g. "from vikram@okaxis", "from Rahul on Google Pay", "by VPA ...")
   const senderMatch = text.match(/(?:from|by)\s+([a-zA-Z0-9._@ -]{2,48})/i);
   const senderHint = senderMatch ? senderMatch[1].trim().slice(0, 48) : 'Verified Bank Credit';
+
+  // If no 12-digit UTR was included (common in GPay/PhonePe/Paytm/BHIM push notifications),
+  // accept either an explicit orderIdHint OR a genuine payment-app/bank credit notification.
+  if (!utr) {
+    if (orderIdHint) {
+      utr = `BNK${crypto
+        .createHash('sha256')
+        .update(`${currency}|${amount}|${orderIdHint}`)
+        .digest('hex')
+        .slice(0, 12)
+        .toUpperCase()}`;
+    } else {
+      const looksLikePaymentAppOrBankPush =
+        /\b(google\s*pay|gpay|phonepe|paytm|bharatpe|bhim|upi|bank|a\/c|account|imps|neft|rtgs|paid\s+you|sent\s+you|received\s+from|from\s+[a-z0-9._@-]{2,})\b/i.test(
+          text
+        );
+      if (!looksLikePaymentAppOrBankPush) return null;
+      utr = `NTF${crypto
+        .createHash('sha256')
+        .update(`${currency}|${amount}|${text.toLowerCase()}`)
+        .digest('hex')
+        .slice(0, 12)
+        .toUpperCase()}`;
+    }
+  }
 
   return {
     amount,
@@ -175,6 +201,63 @@ export function parseBankCreditNotification(rawText: string): ParsedBankAlert | 
     orderIdHint,
     senderHint,
   };
+}
+
+/**
+ * Extracts raw bank SMS / UPI push notification text from ANY common phone forwarder
+ * payload format: raw text/plain string, JSON objects (`rawText`, `message`, `msg`,
+ * `text`, `body`, `content`, `sms`, `notification`, `title` + `text`/`body`),
+ * form-urlencoded bodies, or URL query parameters (`?text=...`, `?msg=...`).
+ */
+export function extractNotificationText(
+  body: unknown,
+  query?: Record<string, unknown>
+): string {
+  if (typeof body === 'string' && body.trim()) {
+    return body.trim().slice(0, 2000);
+  }
+
+  const pickFirstString = (obj: Record<string, unknown> | null | undefined): string => {
+    if (!obj || typeof obj !== 'object') return '';
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const keys = [
+      'rawText',
+      'message',
+      'msg',
+      'text',
+      'body',
+      'content',
+      'sms',
+      'notification',
+      'alert',
+      'payload',
+      'bigText',
+    ];
+    for (const key of keys) {
+      const val = obj[key];
+      if (typeof val === 'string' && val.trim()) {
+        const trimmed = val.trim();
+        if (title && !trimmed.toLowerCase().includes(title.toLowerCase())) {
+          return `${title} ${trimmed}`.slice(0, 2000);
+        }
+        return trimmed.slice(0, 2000);
+      }
+    }
+    if (title) return title.slice(0, 2000);
+    return '';
+  };
+
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const fromBody = pickFirstString(body as Record<string, unknown>);
+    if (fromBody) return fromBody;
+  }
+
+  if (query && typeof query === 'object') {
+    const fromQuery = pickFirstString(query);
+    if (fromQuery) return fromQuery;
+  }
+
+  return '';
 }
 
 export function isAmountMatch(expected: number, actual: number): boolean {
@@ -201,6 +284,7 @@ export class PaymentVerificationStore {
   private bankAlerts = new Map<string, BankCreditAlert>();
   private usedUtrs = new Map<string, string>(); // UTR -> sessionId (anti-replay)
   private listeners = new Map<string, Set<SessionUpdateListener>>();
+  private globalListeners = new Set<SessionUpdateListener>();
   private readonly persistPath: string | null;
 
   constructor(persistPath: string | null = null) {
@@ -225,14 +309,31 @@ export class PaymentVerificationStore {
     };
   }
 
+  subscribeAllSessions(listener: SessionUpdateListener): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
   private notifySession(session: ServerCheckoutSession): void {
     const set = this.listeners.get(session.id);
-    if (!set || set.size === 0) return;
-    for (const listener of set) {
-      try {
-        listener(session);
-      } catch {
-        // Isolate subscriber errors
+    if (set && set.size > 0) {
+      for (const listener of set) {
+        try {
+          listener(session);
+        } catch {
+          // Isolate subscriber errors
+        }
+      }
+    }
+    if (this.globalListeners.size > 0) {
+      for (const listener of this.globalListeners) {
+        try {
+          listener(session);
+        } catch {
+          // Isolate subscriber errors
+        }
       }
     }
   }
@@ -249,8 +350,12 @@ export class PaymentVerificationStore {
             ...s,
             receiptId: s.receiptId || '',
             confirmationId: s.confirmationId || '',
+            refundId: s.refundId || '',
+            refundAmount: Number(s.refundAmount) || 0,
+            refundReason: s.refundReason || '',
+            refundedAt: s.refundedAt || '',
           };
-          if (normalized.status === 'CONFIRMED') {
+          if (normalized.status === 'CONFIRMED' || normalized.status === 'REFUNDED') {
             this.assignConfirmationIdentifiers(normalized);
           }
           this.sessions.set(normalized.id, normalized);
@@ -349,6 +454,8 @@ export class PaymentVerificationStore {
     const nowIso = new Date().toISOString();
     const vpaScope = (allowedMerchantVpa || '').trim().toLowerCase();
 
+    const isPushWithoutUtr = alert.utr.startsWith('NTF');
+
     const applyMatch = (
       session: ServerCheckoutSession,
       source: 'BANK_ALERT_MATCH' | 'BANK_ALERT_ORDER_MATCH' | 'BANK_ALERT_AMOUNT_MATCH'
@@ -359,11 +466,13 @@ export class PaymentVerificationStore {
         return null;
       }
       if (
+        !isPushWithoutUtr &&
         session.submittedUtr &&
         session.submittedUtr.toUpperCase() !== alert.utr.toUpperCase()
       ) {
         return null;
       }
+      // Preserve buyer's real 12-digit UTR if already submitted; otherwise record bank/notification ref
       session.submittedUtr = session.submittedUtr || alert.utr;
       session.submittedRail = session.submittedRail || 'UPI';
       session.status = 'CONFIRMED';
@@ -381,15 +490,17 @@ export class PaymentVerificationStore {
     };
 
     // Tier 1: Exact UTR + exact amount + currency
-    const utrMatch = activeSessions.find(
-      (s) =>
-        s.submittedUtr &&
-        s.submittedUtr.toUpperCase() === alert.utr &&
-        s.currency === alert.currency &&
-        isAmountMatch(s.amount, alert.amount)
-    );
-    if (utrMatch) {
-      return applyMatch(utrMatch, 'BANK_ALERT_MATCH');
+    if (!isPushWithoutUtr) {
+      const utrMatch = activeSessions.find(
+        (s) =>
+          s.submittedUtr &&
+          s.submittedUtr.toUpperCase() === alert.utr &&
+          s.currency === alert.currency &&
+          isAmountMatch(s.amount, alert.amount)
+      );
+      if (utrMatch) {
+        return applyMatch(utrMatch, 'BANK_ALERT_MATCH');
+      }
     }
 
     // Ensure alert UTR isn't already bound to a different session before Order/Amount matching
@@ -405,7 +516,7 @@ export class PaymentVerificationStore {
           s.orderId.toUpperCase() === alert.orderIdHint.toUpperCase() &&
           s.currency === alert.currency &&
           isAmountMatch(s.amount, alert.amount) &&
-          (!s.submittedUtr || s.submittedUtr.toUpperCase() === alert.utr)
+          (isPushWithoutUtr || !s.submittedUtr || s.submittedUtr.toUpperCase() === alert.utr)
       );
       if (orderMatches.length === 1) {
         return applyMatch(orderMatches[0], 'BANK_ALERT_ORDER_MATCH');
@@ -425,7 +536,10 @@ export class PaymentVerificationStore {
         isAmountMatch(s.amount, alert.amount) &&
         (!vpaScope || !s.merchantVpa || s.merchantVpa.trim().toLowerCase() === vpaScope)
     );
-    if (sameAmountPool.length === 1 && !sameAmountPool[0].submittedUtr) {
+    if (
+      sameAmountPool.length === 1 &&
+      (!sameAmountPool[0].submittedUtr || isPushWithoutUtr)
+    ) {
       return applyMatch(sameAmountPool[0], 'BANK_ALERT_AMOUNT_MATCH');
     }
 
@@ -491,6 +605,10 @@ export class PaymentVerificationStore {
       receiptId: '',
       confirmationId: '',
       matchedAlertId: '',
+      refundId: '',
+      refundAmount: 0,
+      refundReason: '',
+      refundedAt: '',
       webhookDeliveryStatus: 'NONE',
       webhookHttpCode: 0,
       createdAt: now.toISOString(),
@@ -500,6 +618,7 @@ export class PaymentVerificationStore {
 
     this.sessions.set(session.id, session);
     this.saveToDisk();
+    this.notifySession(session);
     return session;
   }
 
@@ -526,6 +645,122 @@ export class PaymentVerificationStore {
     return Array.from(this.bankAlerts.values())
       .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))
       .slice(0, Math.max(1, Math.min(200, limit)));
+  }
+
+  /**
+   * Authoritative lookup by sessionId, orderId, receiptId, confirmationId, refundId, or UTR.
+   */
+  findSessionByQuery(rawQuery: string): ServerCheckoutSession | null {
+    const q = String(rawQuery || '').trim();
+    if (!q || q.length > 100) return null;
+    const direct = this.getSession(q);
+    if (direct) return direct;
+
+    const upper = q.toUpperCase();
+    const all = this.listSessions(200);
+    for (const s of all) {
+      if (
+        s.id.toUpperCase() === upper ||
+        s.orderId.toUpperCase() === upper ||
+        (s.receiptId && s.receiptId.toUpperCase() === upper) ||
+        (s.confirmationId && s.confirmationId.toUpperCase() === upper) ||
+        (s.refundId && s.refundId.toUpperCase() === upper) ||
+        (s.submittedUtr && s.submittedUtr.toUpperCase() === upper)
+      ) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Allows a buyer on ANY device to confirm they have paid WITHOUT needing to manually type a UTR.
+   * - If an optional UTR is provided, delegates to strict UTR validation & anti-replay locking.
+   * - Checks if an unmatched real bank/UPI credit alert already arrived for this exact session/amount.
+   * - If merchant enabled Auto-Capture mode, immediately auto-captures with a unique gateway ref (CAP...).
+   * - Otherwise moves session to PENDING_VERIFICATION and alerts the Merchant Console in real time.
+   */
+  claimPayment(
+    sessionId: string,
+    input: {
+      rail?: 'UPI' | 'BANK_TRANSFER';
+      utr?: string;
+      payerVpa?: string;
+      customerName?: string;
+      customerEmail?: string;
+    } = {}
+  ): {
+    ok: boolean;
+    statusCode: number;
+    error?: string;
+    session?: ServerCheckoutSession;
+    autoConfirmed?: boolean;
+  } {
+    const cleanUtr = String(input.utr || '').trim().toUpperCase();
+    if (cleanUtr) {
+      return this.submitCustomerUtr(sessionId, {
+        utr: cleanUtr,
+        rail: input.rail === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI',
+        payerVpa: input.payerVpa,
+        customerName: input.customerName,
+        customerEmail: input.customerEmail,
+      });
+    }
+
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return { ok: false, statusCode: 404, error: 'Payment session not found.' };
+    }
+    if (session.status === 'EXPIRED') {
+      return { ok: false, statusCode: 410, error: 'Payment session has expired.' };
+    }
+    if (session.status === 'CONFIRMED' || session.status === 'REFUNDED') {
+      return { ok: true, statusCode: 200, session, autoConfirmed: false };
+    }
+    if (session.status === 'REJECTED') {
+      return { ok: false, statusCode: 409, error: 'This payment session was rejected.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    session.submittedRail = input.rail === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI';
+    if (input.payerVpa) session.payerVpa = String(input.payerVpa).trim().slice(0, 100);
+    if (input.customerName) session.customerName = String(input.customerName).trim().slice(0, 80);
+    if (input.customerEmail) session.customerEmail = String(input.customerEmail).trim().slice(0, 120);
+
+    // 1. Re-check all unmatched real bank/UPI credit alerts immediately
+    const unmatchedAlerts = Array.from(this.bankAlerts.values())
+      .filter((a) => !a.matchedSessionId)
+      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+    for (const alert of unmatchedAlerts) {
+      const matched = this.matchAlertToSession(alert, session.merchantVpa);
+      if (matched && matched.id === session.id) {
+        this.saveToDisk();
+        this.notifySession(session);
+        return { ok: true, statusCode: 200, session, autoConfirmed: true };
+      }
+    }
+
+    // 2. If Auto-Capture mode is enabled, auto-capture immediately without requiring a manual UTR
+    if (session.autoCaptureOnUtr) {
+      const autoRef = `CAP${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      session.submittedUtr = session.submittedUtr || autoRef;
+      session.status = 'CONFIRMED';
+      session.verifiedBy = 'SANDBOX_AUTO_CAPTURE';
+      session.verifiedAt = nowIso;
+      this.assignConfirmationIdentifiers(session);
+      this.usedUtrs.set(session.submittedUtr, session.id);
+      session.updatedAt = nowIso;
+      this.saveToDisk();
+      this.notifySession(session);
+      return { ok: true, statusCode: 200, session, autoConfirmed: true };
+    }
+
+    // 3. Otherwise mark PENDING_VERIFICATION so Merchant Console receives an instant live alert
+    session.status = 'PENDING_VERIFICATION';
+    session.updatedAt = nowIso;
+    this.saveToDisk();
+    this.notifySession(session);
+    return { ok: true, statusCode: 200, session, autoConfirmed: false };
   }
 
   /**
@@ -556,7 +791,7 @@ export class PaymentVerificationStore {
     if (session.status === 'EXPIRED') {
       return { ok: false, statusCode: 410, error: 'Payment session has expired.' };
     }
-    if (session.status === 'CONFIRMED') {
+    if (session.status === 'CONFIRMED' || session.status === 'REFUNDED') {
       return { ok: true, statusCode: 200, session, autoConfirmed: false };
     }
     if (session.status === 'REJECTED') {
@@ -739,7 +974,7 @@ export class PaymentVerificationStore {
     const session = this.getSession(sessionId);
     if (!session) return { ok: false, statusCode: 404, error: 'Session not found.' };
     if (session.status === 'CONFIRMED') return { ok: true, statusCode: 200, session };
-    if (session.status === 'REJECTED' || session.status === 'EXPIRED') {
+    if (session.status === 'REFUNDED' || session.status === 'REJECTED' || session.status === 'EXPIRED') {
       return { ok: false, statusCode: 409, error: `Cannot confirm a ${session.status} session.` };
     }
 
@@ -774,8 +1009,8 @@ export class PaymentVerificationStore {
   ): { ok: boolean; statusCode: number; error?: string; session?: ServerCheckoutSession } {
     const session = this.getSession(sessionId);
     if (!session) return { ok: false, statusCode: 404, error: 'Session not found.' };
-    if (session.status === 'CONFIRMED') {
-      return { ok: false, statusCode: 409, error: 'Confirmed payments cannot be rejected.' };
+    if (session.status === 'CONFIRMED' || session.status === 'REFUNDED') {
+      return { ok: false, statusCode: 409, error: 'Confirmed or refunded payments cannot be rejected.' };
     }
 
     if (session.submittedUtr && this.usedUtrs.get(session.submittedUtr) === session.id) {
@@ -784,6 +1019,55 @@ export class PaymentVerificationStore {
 
     session.status = 'REJECTED';
     session.updatedAt = new Date().toISOString();
+    this.saveToDisk();
+    this.notifySession(session);
+    return { ok: true, statusCode: 200, session };
+  }
+
+  /**
+   * Issues an authoritative server-side refund for a CONFIRMED payment session.
+   * Persists to disk and notifies both buyer receipt streams and Merchant Console SSE.
+   */
+  refundSession(
+    sessionId: string,
+    input: { amount?: number; reason?: string } = {}
+  ): { ok: boolean; statusCode: number; error?: string; session?: ServerCheckoutSession } {
+    const session = this.getSession(sessionId);
+    if (!session) return { ok: false, statusCode: 404, error: 'Session not found.' };
+    if (session.status === 'REFUNDED') {
+      return { ok: false, statusCode: 409, error: 'This payment has already been refunded.' };
+    }
+    if (session.status !== 'CONFIRMED') {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: `Only CONFIRMED payments can be refunded (current status: ${session.status}).`,
+      };
+    }
+
+    const requestedAmount =
+      input.amount !== undefined && Number.isFinite(Number(input.amount))
+        ? Math.round(Number(input.amount) * 100) / 100
+        : session.amount;
+    if (requestedAmount <= 0 || requestedAmount > session.amount) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Refund amount must be between 0.01 and ${session.amount}.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const reason =
+      String(input.reason || 'Merchant issued full refund').trim().slice(0, 160) ||
+      'Merchant issued full refund';
+
+    session.status = 'REFUNDED';
+    session.refundId = `RFD_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    session.refundAmount = requestedAmount;
+    session.refundReason = reason;
+    session.refundedAt = nowIso;
+    session.updatedAt = nowIso;
     this.saveToDisk();
     this.notifySession(session);
     return { ok: true, statusCode: 200, session };

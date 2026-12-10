@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  extractNotificationText,
   parseBankCreditNotification,
   PaymentVerificationStore,
 } from './paymentVerificationEngine';
@@ -298,5 +299,188 @@ test('PaymentVerificationStore prevents crossing between PENDING_VERIFICATION an
   assert.equal(hostBankSms.confirmedSession, null);
   assert.equal(store.getSession(sThirdParty.id)?.status, 'OPEN');
 });
+
+test('parseBankCreditNotification parses GPay/PhonePe/Paytm push notifications without UTR and rejects OTP/balance alerts', () => {
+  const gpayPush = parseBankCreditNotification('You received ₹649 from Rahul on Google Pay');
+  assert.ok(gpayPush);
+  assert.equal(gpayPush.amount, 649);
+  assert.equal(gpayPush.currency, 'INR');
+  assert.ok(gpayPush.utr.startsWith('NTF'));
+
+  const phonePePush = parseBankCreditNotification(
+    'Payment of Rs. 1,499 received from Vikram via PhonePe'
+  );
+  assert.ok(phonePePush);
+  assert.equal(phonePePush.amount, 1499);
+  assert.ok(phonePePush.utr.startsWith('NTF'));
+
+  const otpMsg = parseBankCreditNotification('Your OTP is 482910 for Rs. 649 transaction');
+  assert.equal(otpMsg, null);
+
+  const balanceOnly = parseBankCreditNotification('Available balance in your bank a/c is Rs. 649.00');
+  assert.equal(balanceOnly, null);
+});
+
+test('PaymentVerificationStore auto-confirms single unambiguous OPEN and PENDING_VERIFICATION sessions from GPay/PhonePe push without UTR and emits global merchant events', () => {
+  const store = new PaymentVerificationStore(null);
+  const globalEvents: string[] = [];
+  const unsub = store.subscribeAllSessions((s) => {
+    globalEvents.push(`${s.orderId}:${s.status}`);
+  });
+
+  // Case 1: OPEN session auto-confirmed by GPay push (no UTR)
+  const sOpen = store.createSession({
+    orderId: 'ORD_GPAY_OPEN',
+    amount: 649,
+    currency: 'INR',
+    description: 'Headphones',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+  });
+  const pushOpen = store.ingestBankAlert({
+    rawText: 'You received ₹649 from Rahul on Google Pay',
+    allowedMerchantVpa: 'host@okaxis',
+  });
+  assert.equal(pushOpen.ok, true);
+  assert.equal(pushOpen.confirmedSession?.id, sOpen.id);
+  assert.equal(pushOpen.confirmedSession?.status, 'CONFIRMED');
+  assert.ok(pushOpen.confirmedSession?.receiptId.startsWith('RCPT-'));
+
+  // Case 2: Buyer already typed 12-digit UTR (PENDING_VERIFICATION), then PhonePe push (no UTR) arrives
+  // -> auto-confirms while PRESERVING the buyer's real 12-digit UTR!
+  const sPending = store.createSession({
+    orderId: 'ORD_PHONEPE_PENDING',
+    amount: 849,
+    currency: 'INR',
+    description: 'Speaker',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+  });
+  store.submitCustomerUtr(sPending.id, { utr: '434266778899', rail: 'UPI' });
+  const pushPending = store.ingestBankAlert({
+    rawText: 'Payment of Rs. 849 received from Priya via PhonePe',
+    allowedMerchantVpa: 'host@okaxis',
+  });
+  unsub();
+
+  assert.equal(pushPending.ok, true);
+  assert.equal(pushPending.confirmedSession?.id, sPending.id);
+  assert.equal(pushPending.confirmedSession?.status, 'CONFIRMED');
+  assert.equal(pushPending.confirmedSession?.submittedUtr, '434266778899');
+  assert.ok(globalEvents.includes('ORD_GPAY_OPEN:CONFIRMED'));
+  assert.ok(globalEvents.includes('ORD_PHONEPE_PENDING:PENDING_VERIFICATION'));
+  assert.ok(globalEvents.includes('ORD_PHONEPE_PENDING:CONFIRMED'));
+});
+
+test('extractNotificationText handles JSON, form-urlencoded, raw text, title+text, and query params', () => {
+  assert.equal(
+    extractNotificationText('You received Rs 499 from Amit on Google Pay'),
+    'You received Rs 499 from Amit on Google Pay'
+  );
+  assert.equal(
+    extractNotificationText({ msg: 'Rs. 1,299 credited to a/c XX2041 via UPI' }),
+    'Rs. 1,299 credited to a/c XX2041 via UPI'
+  );
+  assert.equal(
+    extractNotificationText({ title: 'Google Pay', text: 'You received ₹350 from Riya' }),
+    'Google Pay You received ₹350 from Riya'
+  );
+  assert.equal(
+    extractNotificationText({}, { text: 'Payment of Rs. 250 received from Karan via PhonePe' }),
+    'Payment of Rs. 250 received from Karan via PhonePe'
+  );
+});
+
+test('claimPayment works WITHOUT manual UTR in both MANUAL_REVIEW and AUTO_CAPTURE modes', () => {
+  const store = new PaymentVerificationStore(null);
+
+  // 1. MANUAL_REVIEW: buyer clicks "I've Paid" without UTR -> PENDING_VERIFICATION, then bank push auto-confirms
+  const sManual = store.createSession({
+    orderId: 'ORD_CLAIM_MANUAL',
+    amount: 555,
+    currency: 'INR',
+    description: 'Order 1',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+    autoCaptureOnUtr: false,
+  });
+  const claimManual = store.claimPayment(sManual.id, { rail: 'UPI', customerName: 'Kiran' });
+  assert.equal(claimManual.ok, true);
+  assert.equal(claimManual.autoConfirmed, false);
+  assert.equal(claimManual.session?.status, 'PENDING_VERIFICATION');
+  assert.equal(claimManual.session?.submittedUtr, '');
+
+  const push = store.ingestBankAlert({
+    rawText: 'You received Rs 555 from Kiran on Google Pay',
+    allowedMerchantVpa: 'host@okaxis',
+  });
+  assert.equal(push.ok, true);
+  assert.equal(push.confirmedSession?.id, sManual.id);
+  assert.equal(store.getSession(sManual.id)?.status, 'CONFIRMED');
+
+  // 2. AUTO_CAPTURE: buyer clicks "I've Paid" without UTR -> immediately auto-captured with CAP... ref + receipt
+  const sAuto = store.createSession({
+    orderId: 'ORD_CLAIM_AUTO',
+    amount: 299,
+    currency: 'INR',
+    description: 'Express Order',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+    autoCaptureOnUtr: true,
+  });
+  const claimAuto = store.claimPayment(sAuto.id, { rail: 'UPI' });
+  assert.equal(claimAuto.ok, true);
+  assert.equal(claimAuto.autoConfirmed, true);
+  assert.equal(claimAuto.session?.status, 'CONFIRMED');
+  assert.ok(claimAuto.session?.submittedUtr.startsWith('CAP'));
+  assert.ok(claimAuto.session?.receiptId.startsWith('RCPT-'));
+  assert.ok(claimAuto.session?.confirmationId.startsWith('CNF_'));
+});
+
+test('refundSession transitions CONFIRMED to REFUNDED, blocks invalid states, and findSessionByQuery resolves all IDs', () => {
+  const store = new PaymentVerificationStore(null);
+  const s = store.createSession({
+    orderId: 'ORD_REFUND_TEST',
+    amount: 999,
+    currency: 'INR',
+    description: 'Refundable Item',
+    merchantName: 'HostStore',
+    merchantVpa: 'host@okaxis',
+    autoCaptureOnUtr: true,
+  });
+
+  // Cannot refund OPEN session
+  const premature = store.refundSession(s.id, { reason: 'Too early' });
+  assert.equal(premature.ok, false);
+  assert.equal(premature.statusCode, 409);
+
+  // Auto-capture payment first
+  const claimed = store.claimPayment(s.id, { rail: 'UPI' });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.session?.status, 'CONFIRMED');
+  const receiptId = claimed.session!.receiptId;
+
+  // Lookup by orderId, sessionId, and receiptId
+  assert.equal(store.findSessionByQuery('ord_refund_test')?.id, s.id);
+  assert.equal(store.findSessionByQuery(receiptId)?.id, s.id);
+  assert.equal(store.findSessionByQuery(s.id)?.id, s.id);
+
+  // Issue refund
+  const refunded = store.refundSession(s.id, { reason: 'Customer cancelled order' });
+  assert.equal(refunded.ok, true);
+  assert.equal(refunded.session?.status, 'REFUNDED');
+  assert.ok(refunded.session?.refundId.startsWith('RFD_'));
+  assert.equal(refunded.session?.refundAmount, 999);
+  assert.equal(refunded.session?.refundReason, 'Customer cancelled order');
+
+  // Lookup by refundId works too
+  assert.equal(store.findSessionByQuery(refunded.session!.refundId)?.status, 'REFUNDED');
+
+  // Double refund blocked with 409
+  const dupRefund = store.refundSession(s.id, { reason: 'Duplicate' });
+  assert.equal(dupRefund.ok, false);
+  assert.equal(dupRefund.statusCode, 409);
+});
+
 
 

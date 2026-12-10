@@ -8,8 +8,8 @@ import {
   sanitizeDigits,
   validateCvc,
   validateExpiry,
-} from '../lib/paymentEngine';
-import type { CardNetwork } from '../types/gateway';
+} from '../lib/paymentEngine.ts';
+import type { CardNetwork } from '../types/gateway.ts';
 
 export function signWebhookPayload(payload: string, timestampSec: number, secret: string): string {
   const signedBody = `${timestampSec}.${payload}`;

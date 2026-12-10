@@ -497,6 +497,58 @@ export function DevelopersBrandingView({
         </div>
       </div>
 
+      {/* Production Hosting & Deployment Readiness */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="pb-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Production Hosting &amp; Deployment (Zero Env Keys Required)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Deploy directly to Cloud Run, Render, Railway, Fly.io, Docker, or any Node.js 22+ VPS with zero third-party keys.
+            </p>
+          </div>
+          <span className="text-xs font-mono font-medium text-emerald-700">
+            Health Check: GET /healthz
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <p className="font-semibold text-slate-900">1. Build &amp; Start Commands</p>
+            <code className="block font-mono text-[11px] text-slate-800">
+              npm run build
+            </code>
+            <code className="block font-mono text-[11px] text-slate-800">
+              NODE_ENV=production npm start
+            </code>
+            <p className="text-[11px] text-slate-500">
+              Runs natively via <code className="font-mono">node server.ts</code> on Node 22+ and binds <code className="font-mono">$PORT</code> automatically.
+            </p>
+          </div>
+
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <p className="font-semibold text-slate-900">2. Docker &amp; Persistent Disk</p>
+            <code className="block font-mono text-[11px] text-slate-800">
+              docker build -t aegispay .
+            </code>
+            <code className="block font-mono text-[11px] text-slate-800">
+              docker run -p 3000:3000 -v aegisdata:/app/data aegispay
+            </code>
+            <p className="text-[11px] text-slate-500">
+              Mount <code className="font-mono">/app/data</code> (or set <code className="font-mono">DATA_DIR</code>) to keep sessions, receipts, and settings across redeploys.
+            </p>
+          </div>
+
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <p className="font-semibold text-slate-900">3. Live Auto-Capture Setup</p>
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              Copy your personal Bank Alert Forwarder URL from <strong>Receive Money</strong> into Gmail Apps Script (bank email alerts, zero phone permissions) or a Notification-Access-only forwarder (keep Android Accessibility Service OFF so UPI apps never show a security warning).
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Signed Webhook Outbox Log */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">

@@ -1,16 +1,17 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
-import { createServer as createViteServer } from 'vite';
-import { buildUpiIntentUri } from './src/lib/paymentEngine';
-import { validateWebhookUrlSafe } from './src/lib/securityEngine';
+import { buildUpiIntentUri, extractUtrFromText } from './src/lib/paymentEngine.ts';
+import { validateWebhookUrlSafe } from './src/lib/securityEngine.ts';
+import { SAFE_VPA_REGEX, type UpiAppId } from './src/lib/upiLinks.ts';
 import {
   buildConsoleBootstrapPayload,
   evaluateMerchantAuthorization,
   isSameOriginBrowserRequest,
-} from './src/server/authGuard';
+} from './src/server/authGuard.ts';
 import {
   create3dsChallenge,
   signReceiptConfirmationProof,
@@ -19,26 +20,30 @@ import {
   verify3dsChallenge,
   verifyReceiptConfirmationProof,
   verifyWebhookSignature,
-} from './src/server/cryptoEngine';
-import { buildEmbedSdkScript } from './src/server/embedSdk';
+} from './src/server/cryptoEngine.ts';
+import { buildEmbedSdkScript } from './src/server/embedSdk.ts';
 import {
+  extractNotificationText,
   PaymentVerificationStore,
   type ServerCheckoutSession,
-} from './src/server/paymentVerificationEngine';
-import { ConsoleStateStore } from './src/server/consoleStateStore';
+} from './src/server/paymentVerificationEngine.ts';
+import { ConsoleStateStore } from './src/server/consoleStateStore.ts';
 import {
   buildDemoStoreHtml,
   MerchantProfileStore,
   sanitizePublicCheckoutInput,
   SlidingWindowRateLimiter,
-} from './src/server/publicCheckout';
-import { RuntimeVault } from './src/server/runtimeVault';
+} from './src/server/publicCheckout.ts';
+import { RuntimeVault } from './src/server/runtimeVault.ts';
+import { renderUpiLaunchHtml } from './src/server/upiLaunchPage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Fixed server-confined persistence paths for zero-key self-hosted deployments
-const DATA_DIR = path.resolve(__dirname, 'data');
+// Server-confined persistence directory (supports optional mounted volume via DATA_DIR on cloud hosts)
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, 'data');
 const SESSIONS_DB_PATH = path.resolve(DATA_DIR, 'gateway-sessions.json');
 const MERCHANT_PROFILE_PATH = path.resolve(DATA_DIR, 'merchant-profile.json');
 const CONSOLE_STATE_PATH = path.resolve(DATA_DIR, 'gateway-state.json');
@@ -68,6 +73,24 @@ const merchantProfileStore = new MerchantProfileStore(MERCHANT_PROFILE_PATH);
 const consoleStateStore = new ConsoleStateStore(CONSOLE_STATE_PATH);
 const publicCheckoutLimiter = new SlidingWindowRateLimiter(30, 60_000);
 const bankHookLimiter = new SlidingWindowRateLimiter(60, 60_000);
+
+// Keep merchantProfileStore aligned with persisted console config on boot
+if (!fs.existsSync(MERCHANT_PROFILE_PATH)) {
+  const bootConfig = consoleStateStore.getState().config;
+  merchantProfileStore.updateProfile({
+    merchantName: bootConfig.brandName,
+    merchantSupportEmail: bootConfig.supportEmail,
+    accentColor: bootConfig.accentColor,
+    currency: bootConfig.currency,
+    merchantVpa: bootConfig.upiVpa,
+    payoutAccountName: bootConfig.payoutAccountName,
+    payoutBankName: bootConfig.payoutBankName,
+    payoutAccountNumber: bootConfig.payoutAccountNumber,
+    payoutIfscOrSwift: bootConfig.payoutIfscOrSwift,
+    webhookUrl: bootConfig.webhookUrl,
+    upiVerificationMode: bootConfig.upiVerificationMode,
+  });
+}
 
 
 
@@ -130,7 +153,8 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
     }
   }
 
-  const gatewayConfirmed = session.status === 'CONFIRMED' && Boolean(session.receiptId);
+  const gatewayConfirmed =
+    (session.status === 'CONFIRMED' || session.status === 'REFUNDED') && Boolean(session.receiptId);
   const confirmationProof = gatewayConfirmed
     ? signReceiptConfirmationProof(
         {
@@ -165,6 +189,7 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
     customerEmail: session.customerEmail,
     returnUrl: session.returnUrl,
     status: session.status,
+    autoCaptureOnUtr: Boolean(session.autoCaptureOnUtr),
     submittedUtr: session.submittedUtr,
     submittedRail: session.submittedRail,
     verifiedBy: session.verifiedBy,
@@ -173,6 +198,10 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
     confirmationId: session.confirmationId,
     gatewayConfirmed,
     confirmationProof,
+    refundId: session.refundId || '',
+    refundAmount: session.refundAmount || 0,
+    refundReason: session.refundReason || '',
+    refundedAt: session.refundedAt || '',
     webhookDeliveryStatus: session.webhookDeliveryStatus,
     webhookHttpCode: session.webhookHttpCode,
     createdAt: session.createdAt,
@@ -189,7 +218,7 @@ async function buildPublicSessionPayload(session: ServerCheckoutSession, origin:
  */
 async function dispatchRealSignedWebhook(
   session: ServerCheckoutSession,
-  eventName: 'payment.confirmed' | 'payment.rejected'
+  eventName: 'payment.confirmed' | 'payment.rejected' | 'payment.refunded'
 ): Promise<{ status: 'DELIVERED' | 'FAILED' | 'SKIPPED'; httpCode: number; signature: string }> {
   const endpoint = session.webhookUrl.trim();
   const timestampSec = Math.floor(Date.now() / 1000);
@@ -208,6 +237,14 @@ async function dispatchRealSignedWebhook(
     utr: session.submittedUtr,
     verifiedBy: session.verifiedBy,
     verifiedAt: session.verifiedAt,
+    ...(session.refundId
+      ? {
+          refundId: session.refundId,
+          refundAmount: session.refundAmount,
+          refundReason: session.refundReason,
+          refundedAt: session.refundedAt,
+        }
+      : {}),
   });
   const signature = signWebhookPayload(body, timestampSec, WEBHOOK_SIGNING_SECRET);
 
@@ -254,6 +291,8 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
+  app.use(express.urlencoded({ extended: true, limit: '64kb' }));
+  app.use(express.text({ limit: '64kb', type: ['text/plain', 'text/*'] }));
 
   // Defensive security headers on all API endpoints (never cache sensitive payloads or leak referers)
   app.use('/api', (_req, res, next) => {
@@ -279,6 +318,104 @@ async function startServer() {
   app.get('/demo-store.html', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(buildDemoStoreHtml(merchantProfileStore.getProfile()));
+  });
+
+  // Standalone top-level UPI App Launcher page (breaks out of iframe sandboxes cleanly)
+  app.get('/upi-launch', async (req, res) => {
+    const rawSessionId = typeof req.query.session === 'string' ? req.query.session.trim() : '';
+    const rawApp = typeof req.query.app === 'string' ? req.query.app.trim().toLowerCase() : 'upi';
+    const appChoice: UpiAppId =
+      rawApp === 'gpay' || rawApp === 'phonepe' || rawApp === 'paytm' || rawApp === 'bhim'
+        ? rawApp
+        : 'upi';
+
+    let vpa = '';
+    let merchantName = '';
+    let amount = 0;
+    let currency: 'INR' | 'USD' | 'EUR' = 'INR';
+    let orderId = '';
+    let sessionId = '';
+
+    // When sessionId is present, ALWAYS use authoritative server-locked session fields (anti-tamper)
+    if (/^cs_[a-zA-Z0-9_-]{8,48}$/.test(rawSessionId)) {
+      const serverSession = verificationStore.getSession(rawSessionId);
+      if (!serverSession) {
+        res.status(404).setHeader('Content-Type', 'text/plain; charset=utf-8').send('Payment session not found.');
+        return;
+      }
+      sessionId = serverSession.id;
+      vpa = serverSession.merchantVpa;
+      merchantName = serverSession.merchantName;
+      amount = serverSession.amount;
+      currency = serverSession.currency;
+      orderId = serverSession.orderId;
+    } else {
+      const profile = merchantProfileStore.getProfile();
+      const candidateVpa =
+        typeof req.query.pa === 'string' && req.query.pa.trim()
+          ? req.query.pa.trim()
+          : profile.merchantVpa;
+      if (!SAFE_VPA_REGEX.test(candidateVpa)) {
+        res.status(400).setHeader('Content-Type', 'text/plain; charset=utf-8').send('Invalid UPI ID.');
+        return;
+      }
+      vpa = candidateVpa;
+      merchantName =
+        typeof req.query.pn === 'string' && req.query.pn.trim()
+          ? req.query.pn.trim().slice(0, 50)
+          : profile.merchantName;
+      const parsedAmt = Number(req.query.am);
+      amount = Number.isFinite(parsedAmt) && parsedAmt >= 1 && parsedAmt <= 10_000_000 ? parsedAmt : 1;
+      const rawCur = typeof req.query.cu === 'string' ? req.query.cu.toUpperCase() : 'INR';
+      currency = rawCur === 'USD' || rawCur === 'EUR' ? rawCur : 'INR';
+      orderId =
+        typeof req.query.ord === 'string' && req.query.ord.trim()
+          ? req.query.ord.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 35)
+          : 'ORDER';
+    }
+
+    let qrDataUrl = '';
+    try {
+      const qrUri = buildUpiIntentUri({
+        vpa,
+        merchantName,
+        amount,
+        orderId,
+        currency,
+      });
+      qrDataUrl = await QRCode.toDataURL(qrUri, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 220,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+    } catch {
+      qrDataUrl = '';
+    }
+
+    const html = renderUpiLaunchHtml({
+      vpa,
+      merchantName,
+      amount,
+      currency,
+      orderId,
+      app: appChoice,
+      sessionId: sessionId || undefined,
+      origin: getRequestOrigin(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      qrDataUrl,
+    });
+
+    if (!html) {
+      res.status(400).setHeader('Content-Type', 'text/plain; charset=utf-8').send('Unable to build UPI launcher.');
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(html);
   });
 
   // Default merchant payout profile synced from console (authenticated merchant-only read)
@@ -447,7 +584,11 @@ async function startServer() {
     }
     const origin = getRequestOrigin(req);
     const hookPath = runtimeVault.getBankHookPath();
-    res.json({ hookPath, hookUrl: `${origin}${hookPath}` });
+    res.json({
+      hookPath,
+      hookUrl: `${origin}${hookPath}`,
+      enabled: runtimeVault.isBankHookEnabled(),
+    });
   });
 
   app.post('/api/gateway/bank-hook/rotate', (req, res) => {
@@ -458,7 +599,31 @@ async function startServer() {
     runtimeVault.rotateBankHookId();
     const origin = getRequestOrigin(req);
     const hookPath = runtimeVault.getBankHookPath();
-    res.json({ ok: true, hookPath, hookUrl: `${origin}${hookPath}` });
+    res.json({
+      ok: true,
+      hookPath,
+      hookUrl: `${origin}${hookPath}`,
+      enabled: runtimeVault.isBankHookEnabled(),
+    });
+  });
+
+  app.post('/api/gateway/bank-hook/toggle', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const nextEnabled =
+      typeof body.enabled === 'boolean' ? body.enabled : !runtimeVault.isBankHookEnabled();
+    runtimeVault.setBankHookEnabled(nextEnabled);
+    const origin = getRequestOrigin(req);
+    const hookPath = runtimeVault.getBankHookPath();
+    res.json({
+      ok: true,
+      hookPath,
+      hookUrl: `${origin}${hookPath}`,
+      enabled: runtimeVault.isBankHookEnabled(),
+    });
   });
 
   // Self-hosted persistence active; external Firebase Cloud Sync is not required
@@ -470,7 +635,16 @@ async function startServer() {
     res.json({ enabled: false, mode: 'self-hosted' });
   });
 
-  // Health check
+  // Health checks (supports Cloud Run, Render, Railway, Fly.io, Docker, and reverse proxies)
+  app.get('/healthz', (_req, res) => {
+    res.json({
+      ok: true,
+      status: 'ok',
+      storage: 'self-hosted',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/gateway/health', (_req, res) => {
     res.json({
       status: 'ok',
@@ -479,6 +653,56 @@ async function startServer() {
       zeroKeyCheckout: true,
       storage: 'self-hosted',
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Real-time Merchant Console SSE stream: pushes instant incoming payment & confirmation updates
+  app.get('/api/v1/merchant/events', (req, res) => {
+    const authorized =
+      isAuthorizedMerchantRequest(req) ||
+      (!ENV_API_KEY && isSameOriginBrowserRequest(req.headers));
+    if (!authorized) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const sendList = (triggerSession?: ServerCheckoutSession) => {
+      if (closed) return;
+      try {
+        const payload = {
+          sessions: verificationStore.listSessions(50),
+          bankAlerts: verificationStore.listBankAlerts(50),
+          triggerSessionId: triggerSession?.id || '',
+          triggerStatus: triggerSession?.status || '',
+        };
+        res.write(`event: merchant_update\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // Ignore write errors on closing socket
+      }
+    };
+
+    sendList();
+
+    const unsubscribe = verificationStore.subscribeAllSessions((updated) => {
+      sendList(updated);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (closed) return;
+      res.write(': ping\n\n');
+    }, 15_000);
+
+    req.on('close', () => {
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
     });
   });
 
@@ -499,6 +723,10 @@ async function startServer() {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
   });
+  app.options('/api/v1/sessions/:sessionId/claim-payment', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
   app.options('/api/v1/sessions/:sessionId/events', (_req, res) => {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
@@ -508,6 +736,10 @@ async function startServer() {
     res.status(204).end();
   });
   app.options('/api/v1/receipts/verify', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+  app.options('/api/v1/payments/verify', (_req, res) => {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
   });
@@ -734,6 +966,32 @@ async function startServer() {
     });
   });
 
+  // Zero-key public authoritative Payment & Refund Status Verifier (lookup by orderId, sessionId, receiptId, refundId, or UTR)
+  app.get('/api/v1/payments/verify', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const queryStr = String(
+      req.query.q ||
+        req.query.orderId ||
+        req.query.sessionId ||
+        req.query.receiptId ||
+        req.query.utr ||
+        ''
+    ).trim();
+    if (!queryStr || queryStr.length > 100) {
+      res.status(400).json({ found: false, error: 'Provide a valid orderId, sessionId, receiptId, or UTR.' });
+      return;
+    }
+
+    const session = verificationStore.findSessionByQuery(queryStr);
+    if (!session) {
+      res.json({ found: false, query: queryStr });
+      return;
+    }
+
+    const payload = await buildPublicSessionPayload(session, getRequestOrigin(req));
+    res.json({ found: true, payment: payload });
+  });
+
   // Real-time Server-Sent Events (SSE) stream so checkout pages & apps auto-complete immediately on verification
   app.get('/api/v1/sessions/:sessionId/events', async (req, res) => {
     setPublicNoCredentialsCors(res);
@@ -767,6 +1025,7 @@ async function startServer() {
 
     if (
       initial.status === 'CONFIRMED' ||
+      initial.status === 'REFUNDED' ||
       initial.status === 'REJECTED' ||
       initial.status === 'EXPIRED'
     ) {
@@ -779,6 +1038,7 @@ async function startServer() {
         if (
           !closed &&
           (updated.status === 'CONFIRMED' ||
+            updated.status === 'REFUNDED' ||
             updated.status === 'REJECTED' ||
             updated.status === 'EXPIRED')
         ) {
@@ -802,14 +1062,16 @@ async function startServer() {
     });
   });
 
-  // Public customer endpoint: submit 12-digit UTR / Bank Ref (with anti-replay & instant bank-alert auto-match)
+  // Public customer endpoint: submit 12-digit UTR / Bank Ref (accepts direct UTR or pasted SMS receipt text)
   app.post('/api/v1/sessions/:sessionId/submit-utr', async (req, res) => {
     setPublicNoCredentialsCors(res);
     const body = req.body ?? {};
     const rail = body.rail === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI';
+    const rawUtr = typeof body.utr === 'string' ? body.utr : '';
+    const extractedUtr = extractUtrFromText(rawUtr);
 
     const result = verificationStore.submitCustomerUtr(String(req.params.sessionId || ''), {
-      utr: typeof body.utr === 'string' ? body.utr : '',
+      utr: extractedUtr,
       rail,
       payerVpa: typeof body.payerVpa === 'string' ? body.payerVpa : undefined,
       customerName: typeof body.customerName === 'string' ? body.customerName : undefined,
@@ -829,20 +1091,61 @@ async function startServer() {
     res.json({ ...payload, autoConfirmed: Boolean(result.autoConfirmed) });
   });
 
+  // Public customer endpoint: notify gateway that buyer has paid WITHOUT requiring manual UTR entry
+  // Auto-confirms immediately if a matching bank/UPI credit alert arrived OR Auto-Capture mode is active;
+  // otherwise transitions to PENDING_VERIFICATION and triggers instant live alert on Merchant Console.
+  app.post('/api/v1/sessions/:sessionId/claim-payment', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rail = body.rail === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI';
+    const rawUtr = typeof body.utr === 'string' ? body.utr.trim() : '';
+    const extractedUtr = rawUtr ? extractUtrFromText(rawUtr) : '';
+
+    const result = verificationStore.claimPayment(String(req.params.sessionId || ''), {
+      rail,
+      utr: extractedUtr || undefined,
+      payerVpa: typeof body.payerVpa === 'string' ? body.payerVpa : undefined,
+      customerName: typeof body.customerName === 'string' ? body.customerName : undefined,
+      customerEmail: typeof body.customerEmail === 'string' ? body.customerEmail : undefined,
+    });
+
+    if (!result.ok || !result.session) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    if (result.autoConfirmed) {
+      await dispatchRealSignedWebhook(result.session, 'payment.confirmed');
+    }
+
+    const payload = await buildPublicSessionPayload(result.session, getRequestOrigin(req));
+    res.json({ ...payload, autoConfirmed: Boolean(result.autoConfirmed) });
+  });
+
   async function handleBankAlertIngestBody(req: Request, res: Response) {
-    const body = req.body ?? {};
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const queryObj =
+      req.query && typeof req.query === 'object'
+        ? (req.query as Record<string, unknown>)
+        : {};
+    const rawText = extractNotificationText(req.body, queryObj);
+
+    const amountCandidate = bodyObj.amount ?? queryObj.amount;
+    const currencyCandidate = bodyObj.currency ?? queryObj.currency;
+    const utrCandidate = bodyObj.utr ?? queryObj.utr;
+    const orderIdCandidate = bodyObj.orderId ?? queryObj.orderId;
+    const senderCandidate = bodyObj.sender ?? queryObj.sender;
+
     const result = verificationStore.ingestBankAlert({
-      rawText:
-        typeof body.rawText === 'string'
-          ? body.rawText
-          : typeof body.message === 'string'
-            ? body.message
-            : undefined,
-      amount: body.amount !== undefined ? Number(body.amount) : undefined,
-      currency: body.currency === 'USD' || body.currency === 'EUR' ? body.currency : 'INR',
-      utr: typeof body.utr === 'string' ? body.utr : undefined,
-      orderId: typeof body.orderId === 'string' ? body.orderId : undefined,
-      senderHint: typeof body.sender === 'string' ? body.sender : undefined,
+      rawText: rawText || undefined,
+      amount: amountCandidate !== undefined && amountCandidate !== '' ? Number(amountCandidate) : undefined,
+      currency: currencyCandidate === 'USD' || currencyCandidate === 'EUR' ? currencyCandidate : 'INR',
+      utr: typeof utrCandidate === 'string' ? utrCandidate : undefined,
+      orderId: typeof orderIdCandidate === 'string' ? orderIdCandidate : undefined,
+      senderHint: typeof senderCandidate === 'string' ? senderCandidate : undefined,
       allowedMerchantVpa: merchantProfileStore.getProfile().merchantVpa,
     });
 
@@ -867,8 +1170,7 @@ async function startServer() {
     });
   }
 
-  // Zero-Key Personal Bank SMS / Email Alert Hook (works from any phone forwarder without BANK_BRIDGE_SECRET)
-  app.post('/api/v1/bank-alerts/hook/:hookId', async (req, res) => {
+  async function handlePersonalBankHookRequest(req: Request, res: Response) {
     const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
     const rate = bankHookLimiter.allow(clientIp);
     if (!rate.allowed) {
@@ -880,7 +1182,27 @@ async function startServer() {
       res.status(401).json({ error: 'Invalid or rotated bank alert forwarder URL.' });
       return;
     }
+    if (!runtimeVault.isBankHookEnabled()) {
+      res.status(403).json({
+        error:
+          'Incoming bank alert forwarding is currently disabled in your merchant console. Re-enable it in Receive Money or Security & Fraud.',
+      });
+      return;
+    }
     await handleBankAlertIngestBody(req, res);
+  }
+
+  // Zero-Key Personal Bank SMS / Email / Push Notification Forwarder Hook
+  // Accepts POST (JSON, form-urlencoded, text/plain) and GET (?text=...) from any Android/iOS forwarder app
+  app.options('/api/v1/bank-alerts/hook/:hookId', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+  app.post('/api/v1/bank-alerts/hook/:hookId', async (req, res) => {
+    await handlePersonalBankHookRequest(req, res);
+  });
+  app.get('/api/v1/bank-alerts/hook/:hookId', async (req, res) => {
+    await handlePersonalBankHookRequest(req, res);
   });
 
   // Real Bank SMS / Email Alert Ingestion Bridge (same-origin console or optional server auth)
@@ -929,6 +1251,27 @@ async function startServer() {
     }
 
     const webhookOutcome = await dispatchRealSignedWebhook(result.session, 'payment.rejected');
+    res.json({ session: result.session, webhookOutcome });
+  });
+
+  // Authoritative Merchant Refund (strictly merchant-authenticated, NO wildcard CORS, persists & fires signed webhook)
+  app.post('/api/v1/sessions/:sessionId/refund', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = verificationStore.refundSession(String(req.params.sessionId || ''), {
+      amount: body.amount !== undefined ? Number(body.amount) : undefined,
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+    });
+    if (!result.ok || !result.session) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    const webhookOutcome = await dispatchRealSignedWebhook(result.session, 'payment.refunded');
     res.json({ session: result.session, webhookOutcome });
   });
 
@@ -1093,6 +1436,7 @@ async function startServer() {
 
   // Vite middleware in development; static dist in production
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1100,16 +1444,29 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const indexHtml = path.join(distDir, 'index.html');
+    app.use(express.static(distDir, { maxAge: '1h', index: false }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtml)) {
+        res.status(503).send('Build output missing. Run "npm run build" before starting in production.');
+        return;
+      }
+      res.sendFile(indexHtml);
     });
   }
 
-  const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  const PORT = Number(process.env.PORT) || 3000;
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`AegisPay Open-Source Gateway running on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = () => {
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 void startServer();

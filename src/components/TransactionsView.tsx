@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Ban, CheckCircle2, RotateCcw, Search, X, XCircle } from 'lucide-react';
+import { Ban, CheckCircle2, RotateCcw, Search, ShieldCheck, X, XCircle } from 'lucide-react';
+import type { LiveServerSessionSummary } from '../lib/consoleApi';
 import { canTransitionStatus, formatCurrency, validateUtr } from '../lib/paymentEngine';
 import type { PaymentMethod, TransactionRecord, TransactionStatus } from '../types/gateway';
 import {
@@ -13,7 +14,10 @@ interface TransactionsViewProps {
   transactions: TransactionRecord[];
   selectedTx: TransactionRecord | null;
   onSelectTx: (tx: TransactionRecord | null) => void;
-  onRefundTx: (tx: TransactionRecord) => Promise<void>;
+  onRefundTx: (
+    tx: TransactionRecord,
+    reason?: string
+  ) => Promise<{ ok: boolean; refundId?: string; error?: string }>;
   onCaptureUtr: (tx: TransactionRecord, utr: string) => Promise<void>;
   onRejectTx: (tx: TransactionRecord) => Promise<void>;
   onBanDevice: (fingerprint: string, reason: string) => Promise<void>;
@@ -38,8 +42,16 @@ export function TransactionsView({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [methodFilter, setMethodFilter] = useState<'ALL' | PaymentMethod>('ALL');
   const [manualUtr, setManualUtr] = useState('');
+  const [refundReason, setRefundReason] = useState('');
   const [drawerMessage, setDrawerMessage] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+
+  // Authoritative Payment & Refund Status Verifier state
+  const [verifyQuery, setVerifyQuery] = useState('');
+  const [verifyingStatus, setVerifyingStatus] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
+  const [verifiedPayment, setVerifiedPayment] = useState<LiveServerSessionSummary | null>(null);
+  const [verifyNotFound, setVerifyNotFound] = useState(false);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -68,18 +80,74 @@ export function TransactionsView({
   useEffect(() => {
     if (activeSelected) {
       setManualUtr(activeSelected.utr || '');
+      setRefundReason('');
     } else {
       setManualUtr('');
+      setRefundReason('');
     }
   }, [activeSelected?.id]);
+
+  async function handleVerifyStatusLookup(e: React.FormEvent) {
+    e.preventDefault();
+    const q = verifyQuery.trim();
+    if (!q) return;
+    setVerifyingStatus(true);
+    setVerifyError('');
+    setVerifyNotFound(false);
+    setVerifiedPayment(null);
+    try {
+      const res = await fetch(`/api/v1/payments/verify?q=${encodeURIComponent(q)}`, {
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as {
+        found?: boolean;
+        payment?: LiveServerSessionSummary;
+        error?: string;
+      };
+      if (!res.ok) {
+        setVerifyError(data.error || 'Could not verify payment status.');
+        return;
+      }
+      if (!data.found || !data.payment) {
+        setVerifyNotFound(true);
+        return;
+      }
+      setVerifiedPayment(data.payment);
+    } catch {
+      setVerifyError('Network error while checking payment status.');
+    } finally {
+      setVerifyingStatus(false);
+    }
+  }
 
   async function handleRefund() {
     if (!activeSelected) return;
     setBusyAction(true);
     setDrawerMessage('');
     try {
-      await onRefundTx(activeSelected);
-      setDrawerMessage('Refund issued and HMAC-SHA256 webhook dispatched.');
+      const res = await onRefundTx(activeSelected, refundReason);
+      if (!res.ok) {
+        setDrawerMessage(res.error || 'Refund could not be processed.');
+        return;
+      }
+      setRefundReason('');
+      setDrawerMessage(
+        res.refundId
+          ? `Refund ${res.refundId} persisted on gateway and signed payment.refunded webhook dispatched.`
+          : 'Refund issued and HMAC-SHA256 webhook dispatched.'
+      );
+      if (verifiedPayment && verifiedPayment.id === activeSelected.id) {
+        setVerifiedPayment((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'REFUNDED',
+                refundId: res.refundId || prev.refundId,
+                refundReason: refundReason.trim() || 'Merchant issued full refund',
+              }
+            : prev
+        );
+      }
     } finally {
       setBusyAction(false);
     }
@@ -87,15 +155,20 @@ export function TransactionsView({
 
   async function handleManualUtrCapture() {
     if (!activeSelected) return;
-    if (!validateUtr(manualUtr)) {
+    const trimmed = manualUtr.trim().toUpperCase();
+    if (trimmed && !validateUtr(trimmed)) {
+      setDrawerMessage('Enter a valid 12 to 22 character bank UTR/RRN, or leave blank to confirm receipt.');
+      return;
+    }
+    if (!trimmed && !activeSelected.id.startsWith('cs_')) {
       setDrawerMessage('Enter a valid 12 to 22 character bank UTR or RRN reference.');
       return;
     }
     setBusyAction(true);
     setDrawerMessage('');
     try {
-      await onCaptureUtr(activeSelected, manualUtr.trim().toUpperCase());
-      setDrawerMessage('Bank receipt verified — transaction marked Captured and webhook signed.');
+      await onCaptureUtr(activeSelected, trimmed);
+      setDrawerMessage('Payment confirmed as received — marked Captured and signed webhook dispatched.');
     } finally {
       setBusyAction(false);
     }
@@ -151,6 +224,103 @@ export function TransactionsView({
           Showing {filtered.length} of {transactions.length} records
         </div>
       </div>
+
+      {/* Authoritative Live Payment & Refund Status Verifier */}
+      <section
+        aria-label="Verify payment and refund status"
+        className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+            <h2 className="text-xs font-semibold text-slate-900">
+              Verify Live Payment &amp; Refund Status
+            </h2>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Lookup by Order ID, Session ID, Receipt ID, Refund ID, or UTR
+          </span>
+        </div>
+
+        <form onSubmit={handleVerifyStatusLookup} className="flex flex-col sm:flex-row gap-2.5">
+          <label className="sr-only" htmlFor="verify-status-input">
+            Order ID, Session ID, Receipt ID, or UTR to verify
+          </label>
+          <input
+            id="verify-status-input"
+            type="text"
+            value={verifyQuery}
+            onChange={(e) => setVerifyQuery(e.target.value)}
+            placeholder="e.g. ORD_..., cs_..., RCPT-..., RFD_..., or UTR"
+            className="flex-1 h-9 px-3 text-xs font-mono text-slate-900 placeholder:text-slate-400 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+          />
+          <button
+            type="submit"
+            disabled={verifyingStatus || !verifyQuery.trim()}
+            className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            {verifyingStatus ? 'Checking...' : 'Verify Status'}
+          </button>
+        </form>
+
+        {verifyError && (
+          <p role="alert" className="text-xs font-medium text-red-700">
+            {verifyError}
+          </p>
+        )}
+        {verifyNotFound && (
+          <p className="text-xs text-slate-600">
+            No server payment session found matching <span className="font-mono font-medium">{verifyQuery}</span>.
+          </p>
+        )}
+        {verifiedPayment && (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="font-mono font-semibold text-slate-900">{verifiedPayment.orderId}</span>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {formatCurrency(verifiedPayment.amount, verifiedPayment.currency)}
+              </span>
+              <span
+                className={`font-mono font-semibold ${
+                  verifiedPayment.status === 'CONFIRMED'
+                    ? 'text-emerald-700'
+                    : verifiedPayment.status === 'REFUNDED'
+                      ? 'text-slate-700'
+                      : verifiedPayment.status === 'REJECTED' || verifiedPayment.status === 'EXPIRED'
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                }`}
+              >
+                {verifiedPayment.status}
+              </span>
+              {verifiedPayment.receiptId && (
+                <span className="font-mono text-slate-600">Receipt: {verifiedPayment.receiptId}</span>
+              )}
+              {verifiedPayment.refundId && (
+                <span className="font-mono text-slate-700">
+                  Refund: {verifiedPayment.refundId}
+                  {verifiedPayment.refundReason ? ` (${verifiedPayment.refundReason})` : ''}
+                </span>
+              )}
+            </div>
+            {transactions.find((t) => t.id === verifiedPayment.id) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const found = transactions.find((t) => t.id === verifiedPayment.id);
+                  if (found) {
+                    setDrawerMessage('');
+                    onSelectTx(found);
+                  }
+                }}
+                className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
+              >
+                Inspect / Refund
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Filter Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -437,19 +607,19 @@ export function TransactionsView({
                     <p className="text-xs text-slate-600 mt-1">
                       {activeSelected.utr
                         ? `Customer submitted reference ${activeSelected.utr}. Confirm this exact amount landed in your bank SMS or UPI app before approving.`
-                        : 'Confirm the bank credit in your statement and enter the 12-digit UTR to capture.'}
+                        : 'Customer marked payment as sent without typing a UTR. Confirm the credit landed in your bank/UPI app and click Approve & Capture (UTR optional).'}
                     </p>
                   </div>
                   <div className="space-y-2.5">
                     <label className="sr-only" htmlFor="drawer-utr-input">
-                      Bank UTR Reference
+                      Optional Bank UTR Reference
                     </label>
                     <input
                       id="drawer-utr-input"
                       type="text"
                       value={manualUtr}
                       onChange={(e) => setManualUtr(e.target.value)}
-                      placeholder="12-digit UTR (e.g. 434291847999)"
+                      placeholder="Optional 12-digit UTR (e.g. 434291847999)"
                       className="w-full h-9 px-3 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -473,6 +643,24 @@ export function TransactionsView({
                       </button>
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* Server-Backed Refund Reason Box (if CAPTURED) */}
+              {canTransitionStatus(activeSelected.status, 'REFUNDED') && (
+                <div className="pt-4 border-t border-slate-200 space-y-2">
+                  <label htmlFor="drawer-refund-reason" className="block text-xs font-semibold text-slate-900">
+                    Refund Reason (Optional)
+                  </label>
+                  <input
+                    id="drawer-refund-reason"
+                    type="text"
+                    maxLength={160}
+                    value={refundReason}
+                    onChange={(e) => setRefundReason(e.target.value)}
+                    placeholder="e.g. Customer requested cancellation"
+                    className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
                 </div>
               )}
             </div>
@@ -499,7 +687,7 @@ export function TransactionsView({
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                 >
                   <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Issue Full Refund
+                  {busyAction ? 'Processing Refund...' : 'Issue Full Refund'}
                 </button>
               )}
             </div>

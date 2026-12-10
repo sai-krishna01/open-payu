@@ -474,14 +474,15 @@ ${directCheckoutUrl}
 ></iframe>`,
 
     bank: `# Automatic Real-Time Payment Completion — Zero Secret Headers or Env Keys Needed!
-# Configure Android SMS Forwarder / MacroDroid / Tasker / Gmail Apps Script to POST incoming bank credit alerts:
+# IMPORTANT: Keep Android Accessibility Service OFF (UPI apps block payments if Accessibility is enabled).
+# Use Gmail Apps Script (bank email alerts, 0 phone permissions) OR Notification Access ONLY:
 #
 # Matching order (automatic & cross-session safe):
 #   1) Exact 12-digit UTR + exact amount
 #   2) Unique active Order ID (e.g. ORD_...) + exact amount (auto-completes with zero UTR typing!)
 #   3) Single unambiguous open checkout matching exact amount + currency + merchant UPI
 #
-# Paste your personal forwarder URL (can be rotated anytime in Receive Money):
+# Paste your personal forwarder URL (can be enabled, disabled, or rotated anytime in Receive Money):
 curl -X POST ${personalHookUrl || `${liveOrigin}/api/v1/bank-alerts/hook/<your-personal-hook>`} \\
   -H "Content-Type: application/json" \\
   -d '{

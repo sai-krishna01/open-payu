@@ -11,6 +11,7 @@ export function mapServerSessionToTransaction(
 ): TransactionRecord {
   let status: TransactionStatus = 'INITIATED';
   if (session.status === 'CONFIRMED') status = 'CAPTURED';
+  else if (session.status === 'REFUNDED') status = 'REFUNDED';
   else if (session.status === 'REJECTED' || session.status === 'EXPIRED') status = 'FAILED';
 
   const method = session.submittedRail === 'BANK_TRANSFER' ? 'NETBANKING' : 'UPI';
@@ -20,21 +21,25 @@ export function mapServerSessionToTransaction(
       : `Direct UPI QR · ${session.merchantVpa}`;
 
   const verificationReason =
-    session.status === 'CONFIRMED'
-      ? session.verifiedBy === 'BANK_ALERT_MATCH'
-        ? 'Verified automatically via real-time Bank Credit Alert match (UTR + exact amount)'
-        : session.verifiedBy === 'BANK_ALERT_ORDER_MATCH'
-          ? 'Verified automatically via Bank Credit Alert Order ID + exact amount match'
-          : session.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
-            ? 'Verified automatically via Bank Credit Alert exact amount match'
-            : session.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
-              ? 'Auto-captured in Sandbox Testing Mode after UTR submission'
-              : 'Verified and confirmed manually by merchant in console'
-      : session.status === 'PENDING_VERIFICATION'
-        ? 'Customer submitted 12-digit UTR — awaiting matching bank credit alert or merchant approval'
-        : session.status === 'REJECTED'
-          ? 'Payment reference rejected by merchant (no matching bank credit found)'
-          : 'Server-locked checkout session awaiting customer transfer';
+    session.status === 'REFUNDED'
+      ? `Refunded by merchant (${session.refundId || 'RFD'})${session.refundReason ? ` — ${session.refundReason}` : ''}`
+      : session.status === 'CONFIRMED'
+        ? session.verifiedBy === 'BANK_ALERT_MATCH'
+          ? 'Verified automatically via real-time Bank Credit Alert match (UTR + exact amount)'
+          : session.verifiedBy === 'BANK_ALERT_ORDER_MATCH'
+            ? 'Verified automatically via Bank Credit Alert Order ID + exact amount match'
+            : session.verifiedBy === 'BANK_ALERT_AMOUNT_MATCH'
+              ? 'Verified automatically via Bank Credit Alert exact amount match'
+              : session.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
+                ? 'Auto-captured and confirmed automatically by gateway'
+                : 'Verified and confirmed manually by merchant in console'
+        : session.status === 'PENDING_VERIFICATION'
+          ? session.submittedUtr
+            ? 'Customer submitted UTR — awaiting matching bank credit alert or merchant approval'
+            : 'Customer marked payment as sent — awaiting automatic bank alert or 1-click merchant confirmation'
+          : session.status === 'REJECTED'
+            ? 'Payment reference rejected by merchant (no matching bank credit found)'
+            : 'Server-locked checkout session awaiting customer transfer';
 
   return {
     id: session.id,
@@ -55,9 +60,13 @@ export function mapServerSessionToTransaction(
     deviceFingerprint: 'server_verified_session',
     threeDsStatus: 'NOT_REQUIRED',
     webhookStatus:
-      session.status === 'CONFIRMED' || session.status === 'REJECTED' ? 'DELIVERED' : 'PENDING',
+      session.status === 'CONFIRMED' ||
+      session.status === 'REFUNDED' ||
+      session.status === 'REJECTED'
+        ? 'DELIVERED'
+        : 'PENDING',
     createdAt: session.createdAt,
-    updatedAt: session.verifiedAt || session.createdAt,
+    updatedAt: session.refundedAt || session.verifiedAt || session.createdAt,
   };
 }
 
@@ -70,11 +79,12 @@ export function mergeServerSessionsIntoLedger(
   serverSessions: LiveServerSessionSummary[],
   ownerId: string
 ): TransactionRecord[] {
-  // Include sessions where the customer has submitted a UTR or the session has reached a terminal state
+  // Include sessions where the customer has claimed payment, submitted a UTR, or reached a terminal state
   const meaningfulSessions = serverSessions.filter(
     (s) =>
       s.status === 'PENDING_VERIFICATION' ||
       s.status === 'CONFIRMED' ||
+      s.status === 'REFUNDED' ||
       s.status === 'REJECTED'
   );
 

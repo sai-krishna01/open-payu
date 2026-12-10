@@ -11,6 +11,7 @@ import {
   MessageSquare,
   QrCode,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   XCircle,
@@ -19,6 +20,7 @@ import {
   getPersonalBankHook,
   merchantApiFetch,
   rotatePersonalBankHook,
+  togglePersonalBankHook,
   type BankHookInfo,
   type LiveBankAlertSummary,
   type LiveServerSessionSummary,
@@ -93,6 +95,7 @@ export function ReceiveMoneyView({
   const [bankAlerts, setBankAlerts] = useState<LiveBankAlertSummary[]>([]);
   const [bankHook, setBankHook] = useState<BankHookInfo | null>(null);
   const [rotatingHook, setRotatingHook] = useState(false);
+  const [togglingHook, setTogglingHook] = useState(false);
   const [smsRawText, setSmsRawText] = useState(
     'Rs. 1,499.00 credited to a/c XX2041 via UPI Ref No 434298765432'
   );
@@ -132,10 +135,35 @@ export function ReceiveMoneyView({
     void getPersonalBankHook().then((info) => {
       if (info) setBankHook(info);
     });
+
+    let source: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof window.EventSource === 'function') {
+      try {
+        source = new window.EventSource('/api/v1/merchant/events');
+        source.addEventListener('merchant_update', (event) => {
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as {
+              sessions?: LiveServerSessionSummary[];
+              bankAlerts?: LiveBankAlertSummary[];
+            };
+            if (Array.isArray(payload.sessions)) setLiveSessions(payload.sessions);
+            if (Array.isArray(payload.bankAlerts)) setBankAlerts(payload.bankAlerts);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        source = null;
+      }
+    }
+
     const id = window.setInterval(() => {
       void refreshLiveSessions();
-    }, 4000);
-    return () => window.clearInterval(id);
+    }, 5000);
+    return () => {
+      source?.close();
+      window.clearInterval(id);
+    };
   }, []);
 
   // Fetch genuine scannable ₹1 UPI test QR for the currently entered VPA
@@ -499,7 +527,7 @@ export function ReceiveMoneyView({
 
                 <div>
                   <label htmlFor="receive-verification-mode" className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Bank UTR Verification Mode
+                    Payment Capture &amp; Confirmation Mode
                   </label>
                   <select
                     id="receive-verification-mode"
@@ -507,13 +535,13 @@ export function ReceiveMoneyView({
                     onChange={(e) => setUpiVerificationMode(e.target.value as UpiVerificationMode)}
                     className="w-full h-10 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
-                    <option value="MANUAL_REVIEW">Real Bank Verification (SMS Auto-Match + Manual)</option>
-                    <option value="AUTO_CAPTURE">Instant Auto-Capture (Sandbox Testing)</option>
+                    <option value="MANUAL_REVIEW">Real Bank / UPI Auto-Match</option>
+                    <option value="AUTO_CAPTURE">Auto-Capture Mode (No UTR Required)</option>
                   </select>
                   <p className="mt-1 text-[11px] text-slate-500">
                     {upiVerificationMode === 'MANUAL_REVIEW'
-                      ? 'Orders confirm only when a real bank credit alert matches or you approve.'
-                      : 'Submitted UTRs are immediately marked Captured without bank verification.'}
+                      ? 'Auto-confirms when a real Bank SMS or GPay/PhonePe notification arrives, or via 1-click Confirm Received (no manual UTR required).'
+                      : 'Instantly auto-captures & issues official receipts when the buyer clicks "I\'ve Paid" on any device — zero manual UTR needed.'}
                   </p>
                 </div>
               </div>
@@ -917,31 +945,106 @@ export function ReceiveMoneyView({
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            Forward real bank credit SMS or email alerts from your phone (Android SMS Forwarder, Tasker, MacroDroid, or Gmail Apps Script) directly to your personal forwarder URL below—<strong>zero secret headers or environment keys required</strong>. Matching UTR, Order ID, or exact unambiguous amount auto-confirms buyer checkouts in real time via SSE.
+            Forward real bank credit SMS, email alerts, or <strong>Google Pay / PhonePe / Paytm / BharatPe</strong> push notifications from your phone directly to your personal forwarder URL below—<strong>zero secret headers or API keys required</strong>. Matches UTR, Order ID, or exact unambiguous amount (even on push notifications without a 12-digit UTR) to auto-confirm buyer checkouts in real time.
           </p>
 
           {bankHook && (
-            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-medium text-slate-700">
+                  Incoming Forwarder Status:{' '}
+                  <span
+                    className={
+                      bankHook.enabled
+                        ? 'font-semibold text-emerald-700'
+                        : 'font-semibold text-amber-700'
+                    }
+                  >
+                    {bankHook.enabled ? 'Enabled' : 'Disabled (Paused)'}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={bankHook.enabled}
+                  disabled={togglingHook}
+                  onClick={async () => {
+                    setTogglingHook(true);
+                    try {
+                      const updated = await togglePersonalBankHook(!bankHook.enabled);
+                      if (updated) setBankHook(updated);
+                    } finally {
+                      setTogglingHook(false);
+                    }
+                  }}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                    bankHook.enabled
+                      ? 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      : 'bg-emerald-700 text-white border-emerald-700 hover:bg-emerald-800'
+                  }`}
+                >
+                  {togglingHook
+                    ? 'Updating...'
+                    : bankHook.enabled
+                      ? 'Disable Forwarder'
+                      : 'Enable Forwarder'}
+                </button>
+              </div>
               <p className="text-[11px] font-medium text-slate-500">
-                Personal Zero-Key Forwarder Endpoint (POST JSON: <code className="font-mono text-slate-700">{'{"rawText":"..."}'}</code>)
+                Personal Zero-Key Forwarder Endpoint (accepts JSON, Form <code className="font-mono text-slate-700">msg/text/body</code>, Raw Text, or GET <code className="font-mono text-slate-700">?text=...</code>)
               </p>
               <code className="block text-[11px] font-mono text-slate-800 break-all">
                 {bankHook.hookUrl}
               </code>
+              <div className="pt-2 border-t border-slate-200/80 flex items-start gap-2 text-[11px] text-amber-900">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <p className="leading-relaxed">
+                  <strong>Keep Android Accessibility Service OFF:</strong> Never grant Accessibility permission to SMS/notification forwarder apps, or Google Pay / PhonePe / Paytm will show an <em>&ldquo;Accessibility permission detected&rdquo;</em> security block. Use <strong>Gmail bank-email forwarding (0 phone permissions)</strong> or <strong>Notification Access only</strong>, or disable forwarding above and confirm manually.
+                </p>
+              </div>
             </div>
           )}
 
           <form onSubmit={handleIngestBankAlert} className="space-y-3">
             <div>
-              <label htmlFor="bank-sms-input" className="block text-xs font-medium text-slate-700 mb-1">
-                Test Bank Credit SMS / Alert Parser
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label htmlFor="bank-sms-input" className="block text-xs font-medium text-slate-700">
+                  Test Bank Credit SMS / UPI Push Parser
+                </label>
+                <div className="inline-flex items-center gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSmsRawText(
+                        'Rs. 1,499.00 credited to a/c XX2041 via UPI Ref No 434298765432'
+                      )
+                    }
+                    className="text-blue-700 hover:underline font-medium"
+                  >
+                    Bank SMS
+                  </button>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const active = liveSessions.find(
+                        (s) => s.status === 'OPEN' || s.status === 'PENDING_VERIFICATION'
+                      );
+                      const amt = active ? active.amount : 1499;
+                      setSmsRawText(`You received ₹${amt} from Rahul on Google Pay`);
+                    }}
+                    className="text-blue-700 hover:underline font-medium"
+                  >
+                    GPay Push (No UTR)
+                  </button>
+                </div>
+              </div>
               <textarea
                 id="bank-sms-input"
                 rows={3}
                 value={smsRawText}
                 onChange={(e) => setSmsRawText(e.target.value)}
-                placeholder="Paste any real HDFC / SBI / ICICI / GPay credit SMS with amount and 12-digit UTR..."
+                placeholder="Paste any real HDFC / SBI / ICICI SMS or Google Pay / PhonePe / Paytm received notification..."
                 className="w-full p-2.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
@@ -1036,8 +1139,10 @@ export function ReceiveMoneyView({
                                 : 'Manual'}
                             )
                           </span>
+                        ) : s.status === 'REFUNDED' ? (
+                          <span className="text-slate-700">Refunded</span>
                         ) : s.status === 'PENDING_VERIFICATION' ? (
-                          <span className="text-amber-700">Awaiting Bank</span>
+                          <span className="text-amber-700">Awaiting Confirm</span>
                         ) : s.status === 'REJECTED' ? (
                           <span className="text-red-700">Rejected</span>
                         ) : (

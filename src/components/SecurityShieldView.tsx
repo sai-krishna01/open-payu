@@ -1,5 +1,10 @@
-import { useState } from 'react';
-import { Ban, CheckCircle2, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Ban, CheckCircle2, Plus, ShieldAlert, ShieldCheck, Smartphone, Trash2 } from 'lucide-react';
+import {
+  getPersonalBankHook,
+  togglePersonalBankHook,
+  type BankHookInfo,
+} from '../lib/consoleApi';
 import { formatCurrency } from '../lib/paymentEngine';
 import { evaluateRisk } from '../lib/securityEngine';
 import type { BannedDevice, MerchantConfig, PaymentMethod } from '../types/gateway';
@@ -45,6 +50,20 @@ export function SecurityShieldView({
   const [simEmail, setSimEmail] = useState('buyer@company.com');
   const [simAttempts, setSimAttempts] = useState(1);
   const [simFp, setSimFp] = useState(currentFingerprint);
+
+  // Mobile UPI & Accessibility safety forwarder state
+  const [bankHook, setBankHook] = useState<BankHookInfo | null>(null);
+  const [togglingForwarder, setTogglingForwarder] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getPersonalBankHook().then((info) => {
+      if (active && info) setBankHook(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const activeBannedFps = bannedDevices.filter((d) => d.active).map((d) => d.fingerprint);
   const isCurrentDeviceBanned = activeBannedFps.includes(currentFingerprint);
@@ -374,6 +393,98 @@ export function SecurityShieldView({
           </div>
         </section>
       </div>
+
+      {/* Mobile UPI & Android Accessibility Safety Controls */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+          <div className="flex items-start gap-2.5">
+            <Smartphone className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Mobile UPI &amp; Android Accessibility Safety
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Control incoming phone/email alert forwarding and prevent UPI apps from showing &ldquo;Accessibility permission detected&rdquo; blocks.
+              </p>
+            </div>
+          </div>
+
+          {bankHook && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={bankHook.enabled}
+              disabled={togglingForwarder}
+              onClick={async () => {
+                setTogglingForwarder(true);
+                try {
+                  const updated = await togglePersonalBankHook(!bankHook.enabled);
+                  if (updated) setBankHook(updated);
+                } finally {
+                  setTogglingForwarder(false);
+                }
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                bankHook.enabled
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+              }`}
+            >
+              <span>
+                {togglingForwarder
+                  ? 'Updating...'
+                  : bankHook.enabled
+                    ? 'Alert Forwarder: Enabled (Click to Disable)'
+                    : 'Alert Forwarder: Disabled (Click to Enable)'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-600 leading-relaxed">
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <p className="font-semibold text-slate-900 flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+              Fixing &ldquo;Accessibility permission detected&rdquo; on Android
+            </p>
+            <p>
+              PhonePe, Google Pay, and Paytm enforce an OS-level security check whenever any third-party app has <strong>Android Accessibility Service</strong> enabled. Web browsers cannot grant or disable Android Accessibility permissions directly for your safety.
+            </p>
+            <ol className="list-decimal pl-4 space-y-1 text-slate-700 pt-1">
+              <li>
+                Open Android <strong>Settings &rarr; Accessibility &rarr; Downloaded apps / Installed services</strong>.
+              </li>
+              <li>
+                Disable Accessibility permission for third-party automation, forwarder, or screen-overlay apps.
+              </li>
+              <li>
+                Return to checkout and tap <strong>Open in UPI App</strong> (or use <strong>Save QR &rarr; Scan from Gallery</strong>).
+              </li>
+            </ol>
+          </div>
+
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <p className="font-semibold text-slate-900 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              Zero-Accessibility Auto-Verification Options
+            </p>
+            <p>
+              AegisPay never requires Android Accessibility permission. To auto-verify real UPI payments without triggering UPI app warnings:
+            </p>
+            <ul className="list-disc pl-4 space-y-1 text-slate-700 pt-1">
+              <li>
+                <strong>Gmail / Bank Email Forwarder (Recommended):</strong> Forward bank credit alert emails from Gmail Apps Script — requires <strong>zero phone permissions</strong>.
+              </li>
+              <li>
+                <strong>Notification Access Only:</strong> If using an Android notification forwarder, enable only <em>Notification Access</em> and keep <em>Accessibility Service OFF</em>.
+              </li>
+              <li>
+                <strong>Pause Forwarding Anytime:</strong> Use the toggle above to disable external forwarding immediately and confirm orders manually or via Auto-Capture.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
 
       {/* Device Fingerprinting & Ban Table */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">

@@ -387,6 +387,22 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
         deliverTerminal('confirmed', msg.receipt || msg);
       } else if (msg.type === 'aegispay:rejected') {
         deliverTerminal('rejected', msg.receipt || msg);
+      } else if (msg.type === 'aegispay:open_upi' && typeof msg.href === 'string') {
+        var upiHref = msg.href.trim();
+        var safeUpiPattern = /^(?:upi:\/\/pay\?|tez:\/\/upi\/pay\?|gpay:\/\/upi\/pay\?|phonepe:\/\/pay\?|paytmmp:\/\/pay\?|intent:\/\/(?:upi\/)?pay\?[^"'<>\s]+#Intent;scheme=(?:upi|tez|phonepe|paytmmp);(?:action=android\.intent\.action\.VIEW;)?(?:package=(?:com\.google\.android\.apps\.nbu\.paisa\.user|com\.phonepe\.app|net\.one97\.paytm|in\.org\.npci\.upiapp);)?(?:S\.browser_fallback_url=https?%3A%2F%2F[^"'<>\s;]+;)?end$)/i;
+        if (upiHref.length <= 1536 && safeUpiPattern.test(upiHref)) {
+          try {
+            var anchor = document.createElement('a');
+            anchor.href = upiHref;
+            anchor.rel = 'noopener noreferrer';
+            anchor.style.display = 'none';
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+          } catch (_) {
+            // Fallback handled inside checkout iframe
+          }
+        }
       } else if (msg.type === 'aegispay:closed') {
         closeModal(sessionId);
         if (typeof opts.onClose === 'function') opts.onClose();

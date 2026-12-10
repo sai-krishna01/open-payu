@@ -52,3 +52,24 @@ test('RuntimeVault rotates personal bank hook ID and immediately invalidates the
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeVault persists bankHookEnabled enable/disable toggle across reloads', () => {
+  const { dir, filePath } = createTempVaultPath();
+  try {
+    const vault = new RuntimeVault(filePath);
+    assert.equal(vault.isBankHookEnabled(), true);
+
+    assert.equal(vault.setBankHookEnabled(false), false);
+    assert.equal(vault.isBankHookEnabled(), false);
+
+    const reloadedDisabled = new RuntimeVault(filePath);
+    assert.equal(reloadedDisabled.isBankHookEnabled(), false);
+
+    assert.equal(reloadedDisabled.setBankHookEnabled(true), true);
+    const reloadedEnabled = new RuntimeVault(filePath);
+    assert.equal(reloadedEnabled.isBankHookEnabled(), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

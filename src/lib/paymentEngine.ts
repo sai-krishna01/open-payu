@@ -1,4 +1,4 @@
-import type { CardNetwork, Currency, TransactionStatus } from '../types/gateway';
+import type { CardNetwork, Currency, TransactionStatus } from '../types/gateway.ts';
 
 export function sanitizeDigits(input: string): string {
   return input.replace(/\D/g, '');
@@ -100,12 +100,44 @@ export function buildUpiIntentUri(params: {
     am: formattedAmt,
     cu: params.currency || 'INR',
   });
-  return `upi://pay?${query.toString()}`;
+  return `upi://pay?${query.toString().replace(/\+/g, '%20')}`;
 }
 
 export function validateUtr(utr: string): boolean {
   const trimmed = utr.trim();
   return /^[a-zA-Z0-9]{12,22}$/.test(trimmed);
+}
+
+/**
+ * Extracts a valid 12-22 character Bank UTR / RRN reference from either a direct
+ * reference string or a pasted UPI/Bank SMS confirmation message.
+ */
+export function extractUtrFromText(input: string): string {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) return '';
+  if (validateUtr(trimmed)) return trimmed.toUpperCase();
+
+  const labeledPatterns = [
+    /(?:utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|upi\s*ref(?:\s*no\.?)?|ref(?:\.?\s*no\.?|\s*id|\s*#)?|txn(?:\s*id|\s*ref)?|transaction\s*id|imps(?:\s*ref(?:\s*no\.?)?)?|neft(?:\s*ref(?:\s*no\.?)?)?)\s*[:#\-/]?\s*([a-zA-Z0-9]{12,22})\b/i,
+    /\bupi\/(?:cr|p2a|p2m|p2p)?\/?([0-9]{12})\b/i,
+  ];
+  for (const regex of labeledPatterns) {
+    const match = trimmed.match(regex);
+    if (match && match[1] && validateUtr(match[1])) {
+      return match[1].toUpperCase();
+    }
+  }
+
+  const withoutAccounts = trimmed.replace(
+    /(?:a\/c|acct|account)\s*(?:no\.?)?\s*[:#\-]?\s*[xX*]*\d+/gi,
+    ' '
+  );
+  const digitsMatch = withoutAccounts.match(/\b([0-9]{12})\b/);
+  if (digitsMatch && digitsMatch[1] && validateUtr(digitsMatch[1])) {
+    return digitsMatch[1].toUpperCase();
+  }
+
+  return trimmed.toUpperCase();
 }
 
 const ALLOWED_TRANSITIONS: Record<TransactionStatus, TransactionStatus[]> = {

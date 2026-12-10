@@ -84,3 +84,24 @@ test('mergeServerSessionsIntoLedger prioritizes server status over local duplica
   assert.equal(merged[0].id, 'cs_abcdef1234567890');
   assert.equal(merged[0].status, 'CAPTURED');
 });
+
+test('mergeServerSessionsIntoLedger preserves REFUNDED status and refund details for live sessions', () => {
+  const refundedSession: LiveServerSessionSummary = {
+    ...baseSession,
+    id: 'cs_refunded12345678',
+    orderId: 'ORD_REFUNDED_1',
+    status: 'REFUNDED',
+    refundId: 'RFD_AABBCC112233',
+    refundAmount: 499,
+    refundReason: 'Order cancelled',
+    refundedAt: '2026-12-09T11:00:00.000Z',
+  };
+
+  const merged = mergeServerSessionsIntoLedger([], [refundedSession], 'merchant_1');
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, 'cs_refunded12345678');
+  assert.equal(merged[0].status, 'REFUNDED');
+  assert.match(merged[0].riskReasons[0], /RFD_AABBCC112233/);
+  assert.match(merged[0].riskReasons[0], /Order cancelled/);
+});
+

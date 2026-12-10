@@ -57,7 +57,12 @@ export function isSameOriginBrowserRequest(headers: RequestHeaderBag): boolean {
   const origin = firstHeaderValue(headers.origin);
   const referer = firstHeaderValue(headers.referer);
   const candidate = origin || referer;
-  if (!candidate) return false;
+
+  // Browsers omit Origin on same-origin GET/SSE requests and privacy proxies may strip Referer.
+  // Sec-Fetch-Site is a browser-enforced forbidden header that cannot be forged by cross-origin scripts.
+  if (!candidate) {
+    return secFetchSite === 'same-origin';
+  }
 
   try {
     const parsed = new URL(candidate);

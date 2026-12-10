@@ -1,4 +1,4 @@
-import type { PaymentMethod, RiskEvaluation } from '../types/gateway';
+import type { PaymentMethod, RiskEvaluation } from '../types/gateway.ts';
 
 export interface RiskEvaluationInput {
   amount: number;

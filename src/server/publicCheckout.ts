@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Currency } from '../types/gateway';
-import { isSafeHttpReturnUrl } from './paymentVerificationEngine';
+import type { Currency } from '../types/gateway.ts';
+import { isSafeHttpReturnUrl } from './paymentVerificationEngine.ts';
 
 export interface PublicMerchantProfile {
   merchantName: string;

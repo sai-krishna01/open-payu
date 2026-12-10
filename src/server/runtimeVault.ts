@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { timingSafeEqualStr } from './authGuard';
+import { timingSafeEqualStr } from './authGuard.ts';
 
 interface PersistedRuntimeSecrets {
   version: 1;
   signingSecret: string;
   bankHookId: string;
+  bankHookEnabled: boolean;
   createdAt: string;
   rotatedAt: string;
 }
@@ -49,15 +50,22 @@ export class RuntimeVault {
           typeof parsed.bankHookId === 'string' && HOOK_ID_REGEX.test(parsed.bankHookId)
             ? parsed.bankHookId
             : generateBankHookId();
+        const bankHookEnabled =
+          typeof parsed.bankHookEnabled === 'boolean' ? parsed.bankHookEnabled : true;
         const now = new Date().toISOString();
         const normalized: PersistedRuntimeSecrets = {
           version: 1,
           signingSecret,
           bankHookId,
+          bankHookEnabled,
           createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : now,
           rotatedAt: typeof parsed.rotatedAt === 'string' ? parsed.rotatedAt : now,
         };
-        if (signingSecret !== parsed.signingSecret || bankHookId !== parsed.bankHookId) {
+        if (
+          signingSecret !== parsed.signingSecret ||
+          bankHookId !== parsed.bankHookId ||
+          typeof parsed.bankHookEnabled !== 'boolean'
+        ) {
           this.persist(normalized);
         }
         return normalized;
@@ -71,6 +79,7 @@ export class RuntimeVault {
       version: 1,
       signingSecret: generateSigningSecret(),
       bankHookId: generateBankHookId(),
+      bankHookEnabled: true,
       createdAt: now,
       rotatedAt: now,
     };
@@ -107,6 +116,20 @@ export class RuntimeVault {
 
   public getBankHookPath(): string {
     return `/api/v1/bank-alerts/hook/${this.state.bankHookId}`;
+  }
+
+  public isBankHookEnabled(): boolean {
+    return this.state.bankHookEnabled;
+  }
+
+  public setBankHookEnabled(enabled: boolean): boolean {
+    const next: PersistedRuntimeSecrets = {
+      ...this.state,
+      bankHookEnabled: Boolean(enabled),
+    };
+    this.state = next;
+    this.persist(next);
+    return next.bankHookEnabled;
   }
 
   public isValidBankHookId(candidate: string): boolean {

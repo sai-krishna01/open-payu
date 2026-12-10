@@ -12,12 +12,14 @@ import {
   Printer,
   QrCode,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import type { LiveServerSessionSummary } from '../lib/consoleApi';
-import { formatCurrency, validateUtr } from '../lib/paymentEngine';
+import { extractUtrFromText, formatCurrency, validateUtr } from '../lib/paymentEngine';
 import { downloadPaymentReceipt } from '../lib/receiptExport';
+import { UpiAppLauncherPanel } from './UpiAppLauncherPanel';
 
 interface LiveSessionCheckoutViewProps {
   sessionId: string;
@@ -31,6 +33,7 @@ const STATUS_RANK: Record<LiveServerSessionSummary['status'], number> = {
   CONFIRMED: 3,
   REJECTED: 3,
   EXPIRED: 3,
+  REFUNDED: 4,
 };
 
 function buildReturnUrlWithReceipt(baseUrl: string, session: LiveServerSessionSummary): string {
@@ -64,9 +67,9 @@ function verificationSourceLabel(verifiedBy: LiveServerSessionSummary['verifiedB
     case 'BANK_ALERT_AMOUNT_MATCH':
       return 'Automatic Bank Credit Match (Exact Amount)';
     case 'SANDBOX_AUTO_CAPTURE':
-      return 'Sandbox Instant Auto-Capture';
+      return 'Automatic Gateway Auto-Capture';
     case 'MERCHANT_MANUAL':
-      return 'Merchant Bank Confirmation';
+      return 'Merchant Receive Confirmation';
     default:
       return 'Verified';
   }
@@ -121,7 +124,7 @@ export function LiveSessionCheckoutView({
       if (nextRank < prevRank) {
         return prev;
       }
-      if (prevRank === 3 && prev.status !== incoming.status) {
+      if (prevRank === 3 && nextRank === 3 && prev.status !== incoming.status) {
         return prev;
       }
       return {
@@ -130,6 +133,10 @@ export function LiveSessionCheckoutView({
         receiptId: incoming.receiptId || prev.receiptId,
         confirmationId: incoming.confirmationId || prev.confirmationId,
         confirmationProof: incoming.confirmationProof || prev.confirmationProof,
+        refundId: incoming.refundId || prev.refundId,
+        refundAmount: incoming.refundAmount || prev.refundAmount,
+        refundReason: incoming.refundReason || prev.refundReason,
+        refundedAt: incoming.refundedAt || prev.refundedAt,
         upiQrDataUrl: incoming.upiQrDataUrl || prev.upiQrDataUrl,
       };
     });
@@ -347,23 +354,33 @@ export function LiveSessionCheckoutView({
     });
   }
 
-  async function handleSubmitUtr(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleClaimOrSubmitPayment(e?: React.FormEvent) {
+    if (e) e.preventDefault();
     setSubmitError('');
 
-    if (!validateUtr(utrInput)) {
-      setSubmitError('Enter a valid 12 to 22 character Bank UTR / RRN reference.');
-      return;
+    const rawTrimmed = utrInput.trim();
+    let normalizedUtr = '';
+    if (rawTrimmed) {
+      normalizedUtr = extractUtrFromText(rawTrimmed);
+      if (!validateUtr(normalizedUtr)) {
+        setSubmitError(
+          'Optional UTR must be 12 to 22 alphanumeric characters (or clear it to auto-verify without UTR).'
+        );
+        return;
+      }
+      if (normalizedUtr !== rawTrimmed.toUpperCase()) {
+        setUtrInput(normalizedUtr);
+      }
     }
 
     const targetId = activeSessionIdRef.current;
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(targetId)}/submit-utr`, {
+      const res = await fetch(`/api/v1/sessions/${encodeURIComponent(targetId)}/claim-payment`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          utr: utrInput.trim().toUpperCase(),
+          utr: normalizedUtr || undefined,
           rail,
           payerVpa: payerVpa.trim(),
           customerName: customerName.trim(),
@@ -373,13 +390,13 @@ export function LiveSessionCheckoutView({
       const data = (await res.json()) as LiveServerSessionSummary & { error?: string };
       if (targetId !== activeSessionIdRef.current) return;
       if (!res.ok) {
-        setSubmitError(data.error || 'Could not submit payment reference.');
+        setSubmitError(data.error || 'Could not verify payment status.');
         return;
       }
       applySessionUpdate(data);
     } catch {
       if (targetId === activeSessionIdRef.current) {
-        setSubmitError('Network error while verifying payment reference.');
+        setSubmitError('Network error while checking payment status.');
       }
     } finally {
       if (targetId === activeSessionIdRef.current) {
@@ -460,8 +477,67 @@ export function LiveSessionCheckoutView({
             </div>
 
             <div className="p-6">
-              {/* STATE 1: OFFICIAL CONFIRMED RECEIPT & GATEWAY CONFIRMATION */}
-              {session.status === 'CONFIRMED' ? (
+              {/* STATE 0: REFUNDED RECEIPT */}
+              {session.status === 'REFUNDED' ? (
+                <div className="space-y-5 py-1">
+                  <div className="flex items-start gap-3">
+                    <RotateCcw className="w-6 h-6 text-slate-700 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div>
+                      <h1 className="text-lg font-semibold text-slate-900">
+                        Payment Refunded
+                      </h1>
+                      <p className="text-sm text-slate-600 mt-1">
+                        {formatCurrency(session.refundAmount || session.amount, session.currency)} for order{' '}
+                        <span className="font-mono font-semibold text-slate-900">{session.orderId}</span>{' '}
+                        has been refunded by {session.merchantName}.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                      <span className="text-xs font-semibold text-slate-900">
+                        Official Refund Record
+                      </span>
+                      <span className="text-[11px] font-mono font-semibold text-slate-700">
+                        REFUNDED
+                      </span>
+                    </div>
+                    <dl className="divide-y divide-slate-200/70 text-xs">
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Refund Reference</dt>
+                        <dd className="font-mono font-semibold text-slate-900">
+                          {session.refundId || 'RFD'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Refunded Amount</dt>
+                        <dd className="font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatCurrency(session.refundAmount || session.amount, session.currency)}
+                        </dd>
+                      </div>
+                      {session.refundReason && (
+                        <div className="py-2 flex justify-between gap-4">
+                          <dt className="text-slate-500">Reason</dt>
+                          <dd className="text-slate-900 text-right">{session.refundReason}</dd>
+                        </div>
+                      )}
+                      <div className="py-2 flex justify-between gap-4">
+                        <dt className="text-slate-500">Refunded At</dt>
+                        <dd className="font-mono text-slate-700 tabular-nums">
+                          {formatTimestamp(session.refundedAt)}
+                        </dd>
+                      </div>
+                      {session.receiptId && (
+                        <div className="py-2 flex justify-between gap-4">
+                          <dt className="text-slate-500">Original Receipt</dt>
+                          <dd className="font-mono text-slate-700">{session.receiptId}</dd>
+                        </div>
+                      )}
+                    </dl>
+                  </div>
+                </div>
+              ) : session.status === 'CONFIRMED' ? (
                 <div className="space-y-5 py-1">
                   <div className="flex items-start gap-3">
                     <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -473,8 +549,8 @@ export function LiveSessionCheckoutView({
                         {isAutoVerified
                           ? `Your transfer of ${formatCurrency(session.amount, session.currency)} was automatically verified against the merchant's incoming bank credit alert.`
                           : session.verifiedBy === 'SANDBOX_AUTO_CAPTURE'
-                            ? `Your sandbox test payment of ${formatCurrency(session.amount, session.currency)} was auto-captured.`
-                            : `Your transfer of ${formatCurrency(session.amount, session.currency)} has been verified and confirmed by ${session.merchantName}.`}
+                            ? `Your payment of ${formatCurrency(session.amount, session.currency)} was automatically captured and confirmed by the gateway.`
+                            : `Your transfer of ${formatCurrency(session.amount, session.currency)} has been confirmed as received by ${session.merchantName}.`}
                       </p>
                     </div>
                   </div>
@@ -598,6 +674,14 @@ export function LiveSessionCheckoutView({
                       <Printer className="w-3.5 h-3.5" aria-hidden="true" />
                       Print Receipt
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void fetchSession(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      Refresh Status
+                    </button>
                     {safeReturnUrl && (
                       <a
                         href={safeReturnUrl}
@@ -645,17 +729,29 @@ export function LiveSessionCheckoutView({
                   </div>
                 </div>
               ) : session.status === 'PENDING_VERIFICATION' ? (
-                /* STATE 3: LIVE AUTO-VERIFICATION STREAM */
-                <div className="space-y-6 py-2">
+                /* STATE 3: LIVE AUTO-VERIFICATION STREAM (WORKS WITH OR WITHOUT UTR) */
+                <div className="space-y-5 py-2">
                   <div className="flex items-start gap-3">
                     <Clock className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
                     <div>
                       <h1 className="text-lg font-semibold text-slate-900">
-                        Waiting for Automatic Bank Confirmation
+                        Auto-Detecting Payment Confirmation
                       </h1>
                       <p className="text-sm text-slate-600 mt-1">
-                        UTR <span className="font-mono font-semibold text-slate-900">{session.submittedUtr}</span>{' '}
-                        has been received. This screen updates automatically the instant the merchant&apos;s bank credit alert matches or the payment is approved.
+                        {session.submittedUtr ? (
+                          <>
+                            UTR <span className="font-mono font-semibold text-slate-900">{session.submittedUtr}</span>{' '}
+                            has been received. This screen updates automatically the instant the merchant&apos;s bank credit alert matches or the payment is confirmed.
+                          </>
+                        ) : (
+                          <>
+                            We notified <span className="font-medium text-slate-900">{session.merchantName}</span> that you sent{' '}
+                            <span className="font-mono font-semibold text-slate-900">
+                              {formatCurrency(session.amount, session.currency)}
+                            </span>
+                            . This screen auto-completes the moment the bank/UPI alert arrives or the merchant clicks confirm—no manual UTR needed.
+                          </>
+                        )}
                       </p>
                     </div>
                   </div>
@@ -666,18 +762,51 @@ export function LiveSessionCheckoutView({
                       <dd className="font-mono text-xs text-slate-900">{session.orderId}</dd>
                     </div>
                     <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-slate-500">Submitted UTR</dt>
+                      <dt className="text-slate-500">Payment Reference / UTR</dt>
                       <dd className="font-mono text-xs font-semibold text-slate-900">
-                        {session.submittedUtr}
+                        {session.submittedUtr || 'Auto-detecting (no UTR required)'}
                       </dd>
                     </div>
                     <div className="py-2.5 flex justify-between gap-4">
                       <dt className="text-slate-500">Verification Status</dt>
                       <dd className="font-mono text-xs text-amber-700 font-medium">
-                        Auto-checking bank credit...
+                        Listening for bank / merchant confirmation...
                       </dd>
                     </div>
                   </dl>
+
+                  {!session.submittedUtr && (
+                    <form onSubmit={handleClaimOrSubmitPayment} className="space-y-2">
+                      <label htmlFor="pending-optional-utr" className="block text-xs font-medium text-slate-600">
+                        Optional: Paste 12-Digit UTR or UPI SMS to speed up matching
+                      </label>
+                      {submitError && (
+                        <p role="alert" className="text-xs font-medium text-red-700">
+                          {submitError}
+                        </p>
+                      )}
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="pending-optional-utr"
+                          type="text"
+                          value={utrInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setUtrInput(val.length > 26 ? extractUtrFromText(val) : val);
+                          }}
+                          placeholder="Optional UTR or paste bank SMS"
+                          className="flex-1 h-9 px-3 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                        <button
+                          type="submit"
+                          disabled={submitting || !utrInput.trim()}
+                          className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {submitting ? 'Attaching...' : 'Attach Optional UTR'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   <div className="flex items-center justify-between gap-3">
                     <button
@@ -700,8 +829,8 @@ export function LiveSessionCheckoutView({
                   </div>
                 </div>
               ) : (
-                /* STATE 4: OPEN CHECKOUT FORM (with live SSE auto-complete listener active) */
-                <form onSubmit={handleSubmitUtr} className="space-y-5">
+                /* STATE 4: OPEN CHECKOUT FORM (with live SSE auto-complete listener active & NO mandatory UTR) */
+                <form onSubmit={handleClaimOrSubmitPayment} className="space-y-5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-100">
                     <div>
                       <label htmlFor="live-cust-name" className="block text-xs font-medium text-slate-700 mb-1">
@@ -803,16 +932,20 @@ export function LiveSessionCheckoutView({
                               )}
                             </button>
                           </div>
-                          {session.upiUri && /^upi:\/\/pay\?/i.test(session.upiUri) && (
-                            <a
-                              href={session.upiUri}
-                              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                              Open in UPI App
-                            </a>
-                          )}
                         </div>
+
+                        <UpiAppLauncherPanel
+                          vpa={session.merchantVpa}
+                          merchantName={session.merchantName}
+                          amount={session.amount}
+                          currency={session.currency}
+                          orderId={session.orderId}
+                          qrDataUrl={session.upiQrDataUrl}
+                          embedded={embedded}
+                          sessionId={session.id}
+                          copiedKey={copiedKey}
+                          onCopy={copyWithFeedback}
+                        />
 
                         <div>
                           <label htmlFor="live-payer-vpa" className="block text-xs font-medium text-slate-700 mb-1">
@@ -875,38 +1008,48 @@ export function LiveSessionCheckoutView({
                     </div>
                   )}
 
-                  {/* UTR Submission + Automatic Detection Note */}
-                  <div className="pt-4 border-t border-slate-200 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="live-utr-input" className="block text-xs font-medium text-slate-700">
-                        12-Digit Bank UTR / RRN Reference Number
-                      </label>
+                  {/* No-UTR Auto-Verify Primary Action + Optional UTR Input */}
+                  <div className="pt-4 border-t border-slate-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900">
+                        Completed payment on your phone or UPI app?
+                      </span>
                       <span className="text-[11px] font-medium text-emerald-700">
-                        Auto-detecting bank confirmation
+                        {session.autoCaptureOnUtr
+                          ? 'Auto-capture enabled · No UTR required'
+                          : 'Live auto-detection active across all devices'}
                       </span>
                     </div>
-                    <div className="flex flex-col sm:flex-row gap-3">
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full py-2.5 px-5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50"
+                      style={{ backgroundColor: session.accentColor || '#1D4ED8' }}
+                    >
+                      {submitting
+                        ? 'Verifying Payment...'
+                        : session.autoCaptureOnUtr
+                          ? "I've Paid — Auto-Capture & Confirm"
+                          : "I've Paid — Auto-Verify Payment"}
+                    </button>
+
+                    <div className="pt-1 space-y-1.5">
+                      <label htmlFor="live-utr-input" className="block text-[11px] font-medium text-slate-600">
+                        Optional: 12-Digit Bank UTR / RRN or Paste UPI SMS (not required)
+                      </label>
                       <input
                         id="live-utr-input"
                         type="text"
-                        required
                         value={utrInput}
-                        onChange={(e) => setUtrInput(e.target.value)}
-                        placeholder="e.g. 434298765432"
-                        className="flex-1 h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setUtrInput(val.length > 26 ? extractUtrFromText(val) : val);
+                        }}
+                        placeholder="Leave blank to auto-detect, or paste UTR / SMS"
+                        className="w-full h-9 px-3 text-xs font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
-                      <button
-                        type="submit"
-                        disabled={submitting}
-                        className="px-5 py-2.5 text-sm font-medium text-white rounded-lg transition-opacity disabled:opacity-50 whitespace-nowrap shrink-0"
-                        style={{ backgroundColor: session.accentColor || '#1D4ED8' }}
-                      >
-                        {submitting ? 'Verifying...' : 'Confirm Payment'}
-                      </button>
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      Pay via UPI QR or Bank Transfer. This page auto-completes as soon as the merchant&apos;s bank credit arrives—or paste your 12-digit UTR above for instant matching.
-                    </p>
                   </div>
                 </form>
               )}

@@ -25,7 +25,8 @@ export interface LiveServerSessionSummary {
   customerName: string;
   customerEmail: string;
   returnUrl: string;
-  status: 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REJECTED' | 'EXPIRED';
+  status: 'OPEN' | 'PENDING_VERIFICATION' | 'CONFIRMED' | 'REFUNDED' | 'REJECTED' | 'EXPIRED';
+  autoCaptureOnUtr?: boolean;
   submittedUtr: string;
   submittedRail: 'UPI' | 'BANK_TRANSFER' | 'CARD' | '';
   verifiedBy:
@@ -40,6 +41,10 @@ export interface LiveServerSessionSummary {
   confirmationId?: string;
   gatewayConfirmed?: boolean;
   confirmationProof?: string;
+  refundId?: string;
+  refundAmount?: number;
+  refundReason?: string;
+  refundedAt?: string;
   webhookDeliveryStatus?: 'NONE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
   webhookHttpCode?: number;
   createdAt: string;
@@ -114,6 +119,7 @@ export async function merchantApiFetch(path: string, init?: RequestInit): Promis
 export interface BankHookInfo {
   hookPath: string;
   hookUrl: string;
+  enabled: boolean;
 }
 
 export async function getPersonalBankHook(): Promise<BankHookInfo | null> {
@@ -129,6 +135,19 @@ export async function getPersonalBankHook(): Promise<BankHookInfo | null> {
 export async function rotatePersonalBankHook(): Promise<BankHookInfo | null> {
   try {
     const res = await merchantApiFetch('/api/gateway/bank-hook/rotate', { method: 'POST' });
+    if (!res.ok) return null;
+    return (await res.json()) as BankHookInfo;
+  } catch {
+    return null;
+  }
+}
+
+export async function togglePersonalBankHook(enabled: boolean): Promise<BankHookInfo | null> {
+  try {
+    const res = await merchantApiFetch('/api/gateway/bank-hook/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    });
     if (!res.ok) return null;
     return (await res.json()) as BankHookInfo;
   } catch {
